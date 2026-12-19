@@ -13,19 +13,23 @@ corresponding audio and video files from YouTube, groups all related assets into
 song folder, and searches for a cover in your browser.
 The downloader selects video-only WebM up to 1080 pixels high and converts it to a
 silent HEVC MP4 (libx265, CRF 28, medium preset, faststart). Smaller videos keep
-their resolution. Audio stays in a separate 192 kbps MP3. The song file keeps its
-original timing settings. Use a karaoke player with HEVC support.
+their resolution. The downloader keeps native AAC audio in a separate M4A file.
+If no AAC M4A is available, it converts the best available non-M4A audio stream
+to a 192 kbps MP3. Network failures are reported without retrying another format.
+The song file keeps its timing settings. The legacy `#MP3` header and any existing
+`#AUDIO` header both point to the selected file. Use a player with HEVC and AAC support.
 Songs without a matching WebM stream are reported as failed.
 
 On repeat runs, the downloader checks both files against a small
 `.usdb-media.sha256` record in the song folder. Matching media is reused when
 the YouTube ID and conversion settings are unchanged. Lyrics and timing edits
 still update the TXT. Remove the record to force a refresh, for example if a
-video was edited on YouTube under the same ID. Older folders without a record
-are refreshed once.
+video was edited on YouTube under the same ID. Older cache records are refreshed
+once. A format switch removes the old track only if the current record verifies
+its contents. Unverified legacy MP3 files stay in place.
 
-Both conversions finish before either file is published. If replacement fails,
-the downloader attempts to restore the previous pair. Avoid running two copies
+Both downloads finish before the media and TXT are published. If replacement fails,
+the downloader attempts to restore the previous files. Avoid running two copies
 against the same folder. A system crash can interrupt the separate file moves.
 
 <p align="center">

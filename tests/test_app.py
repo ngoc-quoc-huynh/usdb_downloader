@@ -15,8 +15,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-async def write_audio(*, video_id: str, output_path: Path) -> None:
-    (output_path.parent / f"{output_path.name}.mp3").write_bytes(b"audio")
+async def write_audio(*, video_id: str, output_path: Path) -> Path:
+    audio = output_path.parent / f"{output_path.name}.mp3"
+    audio.write_bytes(b"audio")
+    return audio
 
 
 async def write_video(*, video_id: str, output_path: Path) -> None:
@@ -99,7 +101,6 @@ async def test_run_reports_unreadable_file_and_processes_valid_song(
         "#VIDEO:v=dQw4w9WgXcQ\n",
         encoding="utf-8",
     )
-    app._parser.write_file = MagicMock()
     app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
     app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
 
@@ -139,7 +140,6 @@ async def test_run_with_single_file_success(
     output_dir: Path,
 ) -> None:
     app._parser.iter_files = MagicMock(return_value=iter([sample_file]))
-    app._parser.write_file = MagicMock()
     app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
     app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
 
@@ -151,7 +151,8 @@ async def test_run_with_single_file_success(
         total=1,
         name="Test - My Song",
     )
-    app._parser.write_file.assert_called_once_with(sample_file)
+    text = output_dir / sample_file.name / f"{sample_file.name}.txt"
+    assert f"#MP3:{sample_file.name}.mp3" in text.read_text(encoding="utf-8")
     mock_console.print_song_step.assert_any_call("Parsed song file")
 
     audio_path = app._youtube_downloader.download_audio.call_args.kwargs["output_path"]
@@ -191,13 +192,32 @@ async def test_run_with_single_file_success(
 
 
 @pytest.mark.asyncio
+async def test_run_uses_returned_audio_path(
+    app: App, sample_file: File, output_dir: Path
+) -> None:
+    app._parser.iter_files = MagicMock(return_value=iter([sample_file]))
+
+    async def download_audio(*, video_id: str, output_path: Path) -> Path:
+        output_path.with_suffix(".m4a").write_bytes(b"unused")
+        return await write_audio(video_id=video_id, output_path=output_path)
+
+    app._youtube_downloader.download_audio = AsyncMock(side_effect=download_audio)
+    app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
+
+    await app.run()
+
+    song_dir = output_dir / sample_file.name
+    assert (song_dir / f"{sample_file.name}.mp3").read_bytes() == b"audio"
+    assert not (song_dir / f"{sample_file.name}.m4a").exists()
+
+
+@pytest.mark.asyncio
 async def test_run_with_youtube_downloader_exception(
     app: App,
     mock_console: MagicMock,
     sample_file: File,
 ) -> None:
     app._parser.iter_files = MagicMock(return_value=iter([sample_file]))
-    app._parser.write_file = MagicMock()
     app._youtube_downloader.download_audio = AsyncMock(
         side_effect=YoutubeDownloaderException("Download failed")
     )
@@ -232,7 +252,6 @@ async def test_run_waits_for_sibling_download_after_failure(
         lyrics=[],
     )
     app._parser.iter_files = MagicMock(return_value=iter([sample_file, second_file]))
-    app._parser.write_file = MagicMock()
 
     release_sibling = asyncio.Event()
     sibling_started = asyncio.Event()
@@ -245,15 +264,14 @@ async def test_run_waits_for_sibling_download_after_failure(
 
     mock_console.print_song_start.side_effect = track_song_start
 
-    async def download_audio(video_id: str, output_path: Path) -> None:
+    async def download_audio(video_id: str, output_path: Path) -> Path:
         if video_id == sample_file.video_id:
             if failed_download == "audio":
                 raise YoutubeDownloaderException("Audio failed")
             sibling_started.set()
             await release_sibling.wait()
             sibling_finished.set()
-        else:
-            await write_audio(video_id=video_id, output_path=output_path)
+        return await write_audio(video_id=video_id, output_path=output_path)
 
     async def download_video(video_id: str, output_path: Path) -> None:
         if video_id == sample_file.video_id:
@@ -297,7 +315,7 @@ async def test_run_propagates_unexpected_error_after_sibling_finishes(
     sibling_started = asyncio.Event()
     sibling_finished = asyncio.Event()
 
-    async def download_audio(video_id: str, output_path: Path) -> None:
+    async def download_audio(video_id: str, output_path: Path) -> Path:
         raise RuntimeError("Unexpected download error")
 
     async def download_video(video_id: str, output_path: Path) -> None:
@@ -372,12 +390,11 @@ async def test_run_with_multiple_files_mixed_results(
     )
 
     app._parser.iter_files = MagicMock(return_value=iter([file1, file2, file3]))
-    app._parser.write_file = MagicMock()
 
-    async def download_audio(*, video_id: str, output_path: Path) -> None:
+    async def download_audio(*, video_id: str, output_path: Path) -> Path:
         if video_id == file2.video_id:
             raise YoutubeDownloaderException("Download failed")
-        await write_audio(video_id=video_id, output_path=output_path)
+        return await write_audio(video_id=video_id, output_path=output_path)
 
     app._youtube_downloader.download_audio = AsyncMock(side_effect=download_audio)
     app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)

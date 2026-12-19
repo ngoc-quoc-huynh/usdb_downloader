@@ -52,11 +52,15 @@ class Parser:
 
         logger.info("Scanned %d file(s)", count)
 
-    def write_file(self, file: File) -> None:
-        output_file = self._output_dir / file.name / f"{file.name}.txt"
+    def write_file(
+        self, file: File, *, audio: Path | None = None, directory: Path | None = None
+    ) -> None:
+        output_file = (directory or self._output_dir / file.name) / f"{file.name}.txt"
         output_file.parent.mkdir(parents=True, exist_ok=True)
         with output_file.open("w", encoding="utf-8") as f:
             for key, value in file.headers.items():
+                if audio and key in ("MP3", "AUDIO"):
+                    value = audio.name
                 f.write(f"#{key}:{value}\n")
             f.writelines(f"{line}\n" for line in file.lyrics)
 

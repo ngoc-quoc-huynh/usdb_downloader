@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from usdb_downloader import media_pair
 from usdb_downloader.app import App
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -32,11 +33,12 @@ class SongRun:
         self.console = MagicMock()
         self.console.print_song_step_spinner.return_value = nullcontext()
 
-        async def audio(video_id: str, output_path: Path) -> None:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.with_name(output_path.name + ".mp3").write_bytes(
-                b"audio-" + video_id.encode()
-            )
+        self.extension = "mp3"
+
+        async def audio(video_id: str, output_path: Path) -> Path:
+            path = Path(f"{output_path}.{self.extension}")
+            path.write_bytes(b"audio-" + video_id.encode())
+            return path
 
         async def video(video_id: str, output_path: Path) -> None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,6 +64,127 @@ class SongRun:
 @pytest.fixture
 def song_run(tmp_path: Path, monkeypatch: MonkeyPatch) -> SongRun:
     return SongRun(tmp_path, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extension", ["m4a", "mp3"])
+async def test_audio_extension_is_published_and_reused(
+    song_run: SongRun, extension: str
+) -> None:
+    song_run.extension = extension
+    song_run.song.write_text(
+        "#AUDIO:old.wav\n#VIDEO:v=dQw4w9WgXcQ\n: 0 1 1 First\n", encoding="utf-8"
+    )
+    await song_run.run()
+    await song_run.run()
+
+    audio = Path(f"{song_run.base}.{extension}")
+    assert audio.read_bytes() == b"audio-dQw4w9WgXcQ"
+    headers = song_run.text_path.read_text(encoding="utf-8").splitlines()
+    assert f"#MP3:{audio.name}" in headers
+    assert f"#AUDIO:{audio.name}" in headers
+    assert song_run.audio.await_count == 1
+    assert song_run.video.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first,second", [("m4a", "mp3"), ("mp3", "m4a")])
+async def test_changed_video_removes_previous_audio_extension(
+    song_run: SongRun, first: str, second: str
+) -> None:
+    song_run.extension = first
+    await song_run.run()
+    song_run.write_song(video_id="eQw4w9WgXcQ")
+    song_run.extension = second
+    await song_run.run()
+
+    assert not Path(f"{song_run.base}.{first}").exists()
+    audio = Path(f"{song_run.base}.{second}")
+    assert audio.read_bytes() == b"audio-eQw4w9WgXcQ"
+    assert f"#MP3:{audio.name}" in song_run.text_path.read_text(encoding="utf-8")
+    assert song_run.audio.await_count == 2
+    assert song_run.video.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_switch_preserves_unverified_audio(
+    song_run: SongRun, legacy: bool
+) -> None:
+    await song_run.run()
+    if legacy:
+        (song_run.directory / ".usdb-media.sha256").write_bytes(b"0" * 64)
+    else:
+        song_run.audio_path.write_bytes(b"custom track")
+    previous = song_run.audio_path.read_bytes()
+    song_run.extension = "m4a"
+    await song_run.run()
+    assert song_run.audio_path.read_bytes() == previous
+    assert song_run.base.with_suffix(".m4a").is_file()
+    assert "#MP3:Artist - Song.m4a" in song_run.text_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["missing", "empty", "symlink", "unreadable"])
+async def test_switch_skips_invalid_old_track(
+    song_run: SongRun, damage: str, monkeypatch: MonkeyPatch
+) -> None:
+    await song_run.run()
+    old = song_run.audio_path
+    original = old.read_bytes()
+    if damage == "missing":
+        old.unlink()
+    elif damage == "empty":
+        old.write_bytes(b"")
+    elif damage == "symlink":
+        target = old.rename(old.with_suffix(".original"))
+        old.symlink_to(target)
+    else:
+        digest = media_pair._digest
+
+        def deny_old(path: Path) -> str:
+            if path == old:
+                raise PermissionError
+            return digest(path)
+
+        monkeypatch.setattr(media_pair, "_digest", deny_old)
+
+    song_run.extension = "m4a"
+    await song_run.run()
+    assert song_run.base.with_suffix(".m4a").is_file()
+    assert old.is_symlink() == (damage == "symlink")
+    if damage == "missing":
+        assert not old.exists()
+    else:
+        assert old.read_bytes() == (b"" if damage == "empty" else original)
+
+
+@pytest.mark.asyncio
+async def test_text_publication_failure_restores_previous_outputs(
+    song_run: SongRun, monkeypatch: MonkeyPatch
+) -> None:
+    song_run.extension = "m4a"
+    await song_run.run()
+    song_run.cover_path.write_bytes(b"cover")
+    before = {p.name: p.read_bytes() for p in song_run.directory.iterdir()}
+    song_run.write_song(video_id="eQw4w9WgXcQ", lyric="Updated")
+    song_run.extension = "mp3"
+    replace = Path.replace
+    failed = False
+
+    def fail_once(source: Path, target: Path) -> Path:
+        nonlocal failed
+        if not failed and target == song_run.text_path:
+            failed = True
+            raise OSError("Simulated text publication failure")
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", fail_once)
+    await song_run.run()
+
+    assert failed
+    assert {p.name: p.read_bytes() for p in song_run.directory.iterdir()} == before
+    song_run.console.print_summary.assert_called_with(processed=0, failed=1)
 
 
 @pytest.mark.asyncio

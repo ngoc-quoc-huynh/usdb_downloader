@@ -63,12 +63,16 @@ class YoutubeDownloader:
     }
     _DEFAULT_AUDIO_OPTS: Final[Mapping[str, Any]] = {
         **_DEFAULT_COMMON_OPTS,
-        "format": "bestaudio[ext=m4a]/bestaudio",
-        "final_ext": "mp3",
+        "format": (
+            # Match AAC-LC and HE-AAC v1/v2 without preferring a lower bitrate.
+            r'bestaudio[ext=m4a][acodec~="^(aac|mp4a\.40\.(2|5|29))$"]'
+            "/bestaudio[ext!=m4a]"
+        ),
+        "final_ext": "m4a",
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
+                "preferredcodec": "m4a>best/mp3",
                 "preferredquality": "192",
             }
         ],
@@ -101,16 +105,17 @@ class YoutubeDownloader:
                 f"Failed to download video: {error_msg}"
             ) from e
 
-    async def download_audio(self, video_id: str, output_path: Path) -> None:
+    async def download_audio(self, video_id: str, output_path: Path) -> Path:
         try:
             logger.info("Starting download audio with id %s", video_id)
-            await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 self._download,
                 video_id,
                 output_path,
                 self._DEFAULT_AUDIO_OPTS,
             )
             logger.info("Successfully downloaded audio with id %s", video_id)
+            return result
         except (DownloadError, OSError) as e:
             error_msg = str(e)
             logger.error("Failed to download audio with id %s: %s", video_id, error_msg)
@@ -128,7 +133,7 @@ class YoutubeDownloader:
         video_id: str,
         output_path: Path,
         base_opts: Mapping[str, Any],
-    ) -> None:
+    ) -> Path:
         url = cls._build_download_url(video_id)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # Audio and video can both arrive as WebM. Isolate their intermediates
@@ -141,4 +146,6 @@ class YoutubeDownloader:
                 if ydl.download([url]):
                     raise DownloadError("Media conversion failed")
             ext = base_opts["final_ext"]
-            Path(f"{staged}.{ext}").replace(f"{output_path}.{ext}")
+            if ext == "m4a" and not Path(f"{staged}.m4a").is_file():
+                ext = "mp3"
+            return Path(f"{staged}.{ext}").replace(f"{output_path}.{ext}")

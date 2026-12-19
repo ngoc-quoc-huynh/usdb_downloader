@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
+from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
 from usdb_downloader.youtube_downloader import (
@@ -46,6 +47,35 @@ def output_path(tmp_path: Path) -> Path:
     return tmp_path / "result"
 
 
+@pytest.mark.parametrize("codec", ["aac", "mp4a.40.2", "mp4a.40.5", "mp4a.40.29"])
+def test_audio_selector_accepts_native_aac(codec: str) -> None:
+    formats = [
+        {"format_id": "lower", "ext": "m4a", "acodec": "aac", "vcodec": "none"},
+        {"format_id": "native", "ext": "m4a", "acodec": codec, "vcodec": "none"},
+        {"format_id": "fallback", "ext": "webm", "acodec": "opus", "vcodec": "none"},
+    ]
+    with YoutubeDL({"quiet": True}) as ydl:
+        select = ydl.build_format_selector(
+            YoutubeDownloader._DEFAULT_AUDIO_OPTS["format"]
+        )
+        assert [fmt["format_id"] for fmt in select({"formats": formats})] == ["native"]
+
+
+def test_audio_selector_rejects_non_aac_m4a_and_uses_fallback() -> None:
+    formats = [
+        {"format_id": "invalid", "ext": "m4a", "acodec": "mp4a.6B", "vcodec": "none"},
+        {"format_id": "fallback", "ext": "webm", "acodec": "opus", "vcodec": "none"},
+    ]
+    with YoutubeDL({"quiet": True}) as ydl:
+        select = ydl.build_format_selector(
+            YoutubeDownloader._DEFAULT_AUDIO_OPTS["format"]
+        )
+        assert list(select({"formats": formats[:1]})) == []
+        assert [fmt["format_id"] for fmt in select({"formats": formats})] == [
+            "fallback"
+        ]
+
+
 @pytest.mark.asyncio
 async def test_download_video_correctly(
     youtube_downloader: YoutubeDownloader,
@@ -56,10 +86,11 @@ async def test_download_video_correctly(
     yt_dlp_instance = mock_yt_dlp.return_value
     yt_dlp_instance.__enter__.return_value = yt_dlp_instance
 
-    await youtube_downloader.download_video(
+    result = await youtube_downloader.download_video(
         video_id=video_id,
         output_path=output_path,
     )
+    assert result is None
 
     mock_yt_dlp.assert_called_once()
     args, _ = mock_yt_dlp.call_args
@@ -131,7 +162,7 @@ async def test_download_audio_correctly(
     yt_dlp_instance = mock_yt_dlp.return_value
     yt_dlp_instance.__enter__.return_value = yt_dlp_instance
 
-    await youtube_downloader.download_audio(
+    result = await youtube_downloader.download_audio(
         video_id=video_id,
         output_path=output_path,
     )
@@ -139,19 +170,44 @@ async def test_download_audio_correctly(
     mock_yt_dlp.assert_called_once()
     args, _ = mock_yt_dlp.call_args
     opts = args[0]
-    assert opts["format"] == "bestaudio[ext=m4a]/bestaudio"
+    assert result == Path(f"{output_path}.m4a")
     assert opts["postprocessors"] == [
         {
             "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
+            "preferredcodec": "m4a>best/mp3",
             "preferredquality": "192",
         }
     ]
-    assert output_path.with_suffix(".mp3").read_bytes() == b"finished"
+    assert output_path.with_suffix(".m4a").read_bytes() == b"finished"
 
     yt_dlp_instance.download.assert_called_once_with(
         [f"https://www.youtube.com/watch?v={video_id}"]
     )
+
+
+@pytest.mark.asyncio
+async def test_download_audio_publishes_mp3_fallback(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+) -> None:
+    instance = mock_yt_dlp.return_value
+    instance.__enter__.return_value = instance
+
+    def finish_fallback(_urls: list[str]) -> int:
+        template = mock_yt_dlp.call_args.args[0]["outtmpl"]
+        Path(template % {"ext": "mp3"}).write_bytes(b"converted")
+        return 0
+
+    instance.download.side_effect = finish_fallback
+    result = await youtube_downloader.download_audio(video_id, output_path)
+
+    assert result == Path(f"{output_path}.mp3")
+    assert output_path.with_suffix(".mp3").read_bytes() == b"converted"
+    assert not output_path.with_suffix(".m4a").exists()
+    mock_yt_dlp.assert_called_once()
+    instance.download.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -171,6 +227,8 @@ async def test_download_audio_raises_exception_on_download_error(
         )
 
     assert "Failed to download audio: Download failed" in str(exc_info.value)
+    mock_yt_dlp.assert_called_once()
+    yt_dlp_instance.download.assert_called_once()
 
 
 @pytest.mark.asyncio

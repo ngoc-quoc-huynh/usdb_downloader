@@ -85,7 +85,7 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
         capture_output=True,
         timeout=30,
     ).stdout
-    for encoder in (b"libvpx-vp9", b"libx265", b"libmp3lame", b" aac "):
+    for encoder in (b"libvpx-vp9", b"libx265", b"libmp3lame", b"libopus", b" aac "):
         if encoder not in encoders:
             pytest.skip(
                 f"Required FFmpeg encoder unavailable: {encoder.decode().strip()}"
@@ -93,6 +93,7 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
 
     video = tmp_path / "video.webm"
     audio = tmp_path / "audio.m4a"
+    fallback = tmp_path / "fallback.webm"
     run_ffmpeg(
         "-f",
         "lavfi",
@@ -119,9 +120,25 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
         "-y",
         str(audio),
     )
+    run_ffmpeg(
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=1000:sample_rate=48000:duration=0.3",
+        "-af",
+        "adelay=500:all=1,apad",
+        "-t",
+        "1.25",
+        "-c:a",
+        "libopus",
+        "-y",
+        str(fallback),
+    )
+    original_audio = audio.read_bytes()
     original_times = video_timestamps(video)
     converted_video = postprocess(video, YoutubeDownloader._DEFAULT_VIDEO_OPTS)
     converted_audio = postprocess(audio, YoutubeDownloader._DEFAULT_AUDIO_OPTS)
+    converted_fallback = postprocess(fallback, YoutubeDownloader._DEFAULT_AUDIO_OPTS)
 
     video_streams = probe(converted_video)["streams"]
     assert len(video_streams) == 1
@@ -129,7 +146,13 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
     assert video_streams[0]["codec_type"] == "video"
     assert abs(float(video_streams[0]["start_time"])) <= 0.001
     assert abs(float(video_streams[0]["duration"]) - 1.25) <= 0.002
-    assert probe(converted_audio)["streams"][0]["codec_name"] == "mp3"
+    assert converted_audio.suffix == ".m4a"
+    assert converted_audio.read_bytes() == original_audio
+    assert probe(converted_audio)["streams"][0]["codec_name"] == "aac"
+    assert converted_fallback.suffix == ".mp3"
+    fallback_stream = probe(converted_fallback)["streams"][0]
+    assert fallback_stream["codec_name"] == "mp3"
+    assert int(fallback_stream["bit_rate"]) == 192000
     mp4 = converted_video.read_bytes()
     assert mp4.index(b"moov") < mp4.index(b"mdat")
 
@@ -141,12 +164,13 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
     assert timestamps == pytest.approx(original_times, abs=0.001)
     assert len(frames) == len(timestamps) * frame_size
     flash = next(t for i, t in enumerate(timestamps) if frames[i * frame_size] > 200)
-    pcm = run_ffmpeg(
-        "-i", str(converted_audio), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"
-    )
-    samples = array("h", pcm)
-    if sys.byteorder != "little":
-        samples.byteswap()
-    tone = next(i / 48000 for i, sample in enumerate(samples) if abs(sample) > 1500)
     assert abs(flash - 0.5) <= 0.05
-    assert abs(tone - flash) <= 0.02
+    for converted in (converted_audio, converted_fallback):
+        pcm = run_ffmpeg(
+            "-i", str(converted), "-f", "s16le", "-ac", "1", "-ar", "48000", "-"
+        )
+        samples = array("h", pcm)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        tone = next(i / 48000 for i, sample in enumerate(samples) if abs(sample) > 1500)
+        assert abs(tone - flash) <= 0.02
