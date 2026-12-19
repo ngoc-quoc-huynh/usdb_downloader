@@ -96,7 +96,7 @@ class Parser:
 
         headers["COVER"] = f"{name}.jpg"
         headers["MP3"] = f"{name}.mp3"
-        headers["VIDEO"] = f"{name}.webm"
+        headers["VIDEO"] = f"{name}.mp4"
 
         logger.info("Parsed file %s", name)
 

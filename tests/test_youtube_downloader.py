@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
@@ -13,7 +14,6 @@ from usdb_downloader.youtube_downloader import (
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from pathlib import Path
 
 
 @pytest.fixture
@@ -24,6 +24,15 @@ def youtube_downloader() -> YoutubeDownloader:
 @pytest.fixture
 def mock_yt_dlp() -> Generator[MagicMock]:
     with patch("usdb_downloader.youtube_downloader.YoutubeDL") as mock:
+
+        def finish_download(_urls: list[str]) -> int:
+            opts = mock.call_args.args[0]
+            template = opts["outtmpl"]
+            path = Path(template % {"ext": opts["final_ext"]})
+            path.write_bytes(b"finished")
+            return 0
+
+        mock.return_value.download.side_effect = finish_download
         yield mock
 
 
@@ -55,9 +64,17 @@ async def test_download_video_correctly(
     mock_yt_dlp.assert_called_once()
     args, _ = mock_yt_dlp.call_args
     opts = args[0]
-    assert opts["format"] == "bestvideo[ext=webm]"
-    assert opts["merge_output_format"] == "webm"
-    assert opts["outtmpl"] == f"{output_path}.%(ext)s"
+    assert opts["format"] == "bestvideo[ext=webm][height<=1080]"
+    assert opts["postprocessors"] == [
+        {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"}
+    ]
+    flags = opts["postprocessor_args"]["videoconvertor+ffmpeg_o"]
+    assert flags[flags.index("-crf") + 1] == "28"
+    assert flags[flags.index("-preset") + 1] == "medium"
+    assert flags[flags.index("-c:v") + 1] == "libx265"
+    assert flags[flags.index("-movflags") + 1] == "+faststart"
+    assert "-an" in flags
+    assert list(output_path.parent.iterdir()) == [output_path.with_suffix(".mp4")]
 
     yt_dlp_instance.download.assert_called_once_with(
         [f"https://www.youtube.com/watch?v={video_id}"]
@@ -81,6 +98,27 @@ async def test_download_video_raises_exception_on_download_error(
         )
 
     assert "Failed to download video: Download failed" in str(e.value)
+
+
+@pytest.mark.asyncio
+async def test_failed_conversion_keeps_previous_video(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+) -> None:
+    previous = output_path.with_suffix(".mp4")
+    previous.write_bytes(b"previous")
+    instance = mock_yt_dlp.return_value
+    instance.__enter__.return_value = instance
+    instance.download.side_effect = None
+    instance.download.return_value = 1
+
+    with pytest.raises(YoutubeDownloaderException, match="Media conversion failed"):
+        await youtube_downloader.download_video(video_id, output_path)
+
+    assert previous.read_bytes() == b"previous"
+    assert list(output_path.parent.iterdir()) == [previous]
 
 
 @pytest.mark.asyncio
@@ -109,7 +147,7 @@ async def test_download_audio_correctly(
             "preferredquality": "192",
         }
     ]
-    assert opts["outtmpl"] == f"{output_path}.%(ext)s"
+    assert output_path.with_suffix(".mp3").read_bytes() == b"finished"
 
     yt_dlp_instance.download.assert_called_once_with(
         [f"https://www.youtube.com/watch?v={video_id}"]
@@ -161,8 +199,8 @@ async def test_download_video_escapes_percent_in_filename(
     )
 
     opts = mock_yt_dlp.call_args.args[0]
-    expected_outtmpl = f"{tmp_path / expected_template_name}.%(ext)s"
-    assert opts["outtmpl"] == expected_outtmpl
+    assert Path(opts["outtmpl"]).name == f"{expected_template_name}.%(ext)s"
+    assert Path(f"{output_path}.mp4").read_bytes() == b"finished"
 
 
 @pytest.mark.asyncio
@@ -185,6 +223,6 @@ async def test_download_video_with_complex_name(
     args, _ = mock_yt_dlp.call_args
     opts = args[0]
 
-    expected_outtmpl = f"{output_path}.%(ext)s"
-    assert opts["outtmpl"] == expected_outtmpl
+    assert Path(opts["outtmpl"]).name == f"{output_path.name}.%(ext)s"
+    assert Path(f"{output_path}.mp4").read_bytes() == b"finished"
     assert "feat" in str(opts["outtmpl"])

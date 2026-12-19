@@ -58,7 +58,7 @@ def test_iter_files_yields_single_file(parser: Parser, input_path: Path) -> None
             "COVER": "Test - My Song.jpg",
             "MP3": "Test - My Song.mp3",
             "TITLE": "My Song",
-            "VIDEO": "Test - My Song.webm",
+            "VIDEO": "Test - My Song.mp4",
         },
         lyrics=[
             ": 0 1 2 My",
@@ -129,7 +129,7 @@ def test_iter_files_yields_multiple_files(parser: Parser, input_path: Path) -> N
             "COVER": "Test - Your Song.jpg",
             "MP3": "Test - Your Song.mp3",
             "TITLE": "Your Song",
-            "VIDEO": "Test - Your Song.webm",
+            "VIDEO": "Test - Your Song.mp4",
         },
         lyrics=[
             ": 0 1 2 Your",
@@ -145,7 +145,7 @@ def test_iter_files_yields_multiple_files(parser: Parser, input_path: Path) -> N
             "COVER": "Test - My Song.jpg",
             "MP3": "Test - My Song.mp3",
             "TITLE": "My Song",
-            "VIDEO": "Test - My Song.webm",
+            "VIDEO": "Test - My Song.mp4",
         },
         lyrics=[
             ": 0 1 2 My",
@@ -164,7 +164,7 @@ def test_write_file(parser: Parser, output_path: Path) -> None:
             "COVER": "Test - My Song.jpg",
             "MP3": "Test - My Song.mp3",
             "TITLE": "My Song",
-            "VIDEO": "Test - My Song.webm",
+            "VIDEO": "Test - My Song.mp4",
         },
         lyrics=[
             ": 0 1 2 My",
@@ -182,7 +182,7 @@ def test_write_file(parser: Parser, output_path: Path) -> None:
     assert lines[1] == "#COVER:Test - My Song.jpg"
     assert lines[2] == "#MP3:Test - My Song.mp3"
     assert lines[3] == "#TITLE:My Song"
-    assert lines[4] == "#VIDEO:Test - My Song.webm"
+    assert lines[4] == "#VIDEO:Test - My Song.mp4"
     assert lines[5] == ": 0 1 2 My"
     assert lines[6] == ": 3 4 5 Song "
 
@@ -240,7 +240,7 @@ def test_parse_file_correctly(
             "LANGUAGE": "English",
             "MP3": "Test - My Song.mp3",
             "TITLE": "My Song",
-            "VIDEO": "Test - My Song.webm",
+            "VIDEO": "Test - My Song.mp4",
             "YEAR": "2025",
         },
         lyrics=[
@@ -285,7 +285,7 @@ def test_parse_file_overwrites_existing_headers(
             "LANGUAGE": "English",
             "MP3": "Test - My Song.mp3",
             "TITLE": "My Song",
-            "VIDEO": "Test - My Song.webm",
+            "VIDEO": "Test - My Song.mp4",
             "YEAR": "2025",
         },
         lyrics=[
@@ -316,6 +316,34 @@ def test_parse_file_preserves_video_gap(
     assert file is not None
     assert file.video_id == "dQw4w9WgXcQ"
     assert file.headers["VIDEOGAP"] == "0"
+
+
+def test_write_file_preserves_timing_and_lyrics(
+    parser: Parser, input_path: Path, output_path: Path
+) -> None:
+    source = input_path / "Test - My Song.txt"
+    _create_test_file(
+        source,
+        "#BPM:120\n#GAP:390\n#VIDEOGAP:1.25\n#END:123456\n"
+        "#VIDEO:v=dQw4w9WgXcQ\n: 0 4 60 My\n- 4 8\n: 8 4 62 Song\nE\n",
+    )
+
+    file = parser._parse_file(source)
+    assert file is not None
+    parser.write_file(file)
+
+    lines = (
+        (output_path / source.stem / source.name)
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    assert "#BPM:120" in lines
+    assert "#GAP:390" in lines
+    assert "#VIDEOGAP:1.25" in lines
+    assert "#END:123456" in lines
+    assert "#MP3:Test - My Song.mp3" in lines
+    assert "#VIDEO:Test - My Song.mp4" in lines
+    assert lines[-4:] == [": 0 4 60 My", "- 4 8", ": 8 4 62 Song", "E"]
 
 
 def test_parse_file_returns_none_when_video_id_is_missing(

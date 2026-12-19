@@ -11,7 +11,22 @@ from [USDB (UltraStar Deluxe Database)](https://usdb.animux.de/).
 The tool takes `.txt` song files from USDB as input, automatically downloads the
 corresponding audio and video files from YouTube, groups all related assets into a single
 song folder, and searches for a cover in your browser.
-Video downloads require a compatible WebM source; songs without one are reported as failed.
+The downloader selects video-only WebM up to 1080 pixels high and converts it to a
+silent HEVC MP4 (libx265, CRF 28, medium preset, faststart). Smaller videos keep
+their resolution. Audio stays in a separate 192 kbps MP3. The song file keeps its
+original timing settings. Use a karaoke player with HEVC support.
+Songs without a matching WebM stream are reported as failed.
+
+On repeat runs, the downloader checks both files against a small
+`.usdb-media.sha256` record in the song folder. Matching media is reused when
+the YouTube ID and conversion settings are unchanged. Lyrics and timing edits
+still update the TXT. Remove the record to force a refresh, for example if a
+video was edited on YouTube under the same ID. Older folders without a record
+are refreshed once.
+
+Both conversions finish before either file is published. If replacement fails,
+the downloader attempts to restore the previous pair. Avoid running two copies
+against the same folder. A system crash can interrupt the separate file moves.
 
 <p align="center">
     <img
@@ -36,6 +51,7 @@ If you don't have asdf installed or prefer not to use it, you can install the re
 
 - [python](https://www.python.org/downloads/)
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- [FFmpeg](https://ffmpeg.org/) with libx265 and MP3 encoding support
 
 Make sure to use the version specified in the [.tool-versions ](../.tool-versions) file to avoid compatibility issues.
 

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from yt_dlp import YoutubeDL
@@ -11,7 +14,6 @@ from usdb_downloader.silent_logger import SilentLogger
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +33,38 @@ class YoutubeDownloader:
     }
     _DEFAULT_VIDEO_OPTS: Final[Mapping[str, Any]] = {
         **_DEFAULT_COMMON_OPTS,
-        "format": "bestvideo[ext=webm]",
-        "merge_output_format": "webm",
+        "format": "bestvideo[ext=webm][height<=1080]",
+        "final_ext": "mp4",
+        "postprocessors": [
+            {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
+        ],
+        "postprocessor_args": {
+            # Keep source presentation times without forcing a frame rate.
+            "videoconvertor+ffmpeg_o": [
+                "-an",
+                "-c:v",
+                "libx265",
+                "-crf",
+                "28",
+                "-preset",
+                "medium",
+                "-pix_fmt",
+                "yuv420p",
+                "-tag:v",
+                "hvc1",
+                "-fps_mode",
+                "passthrough",
+                "-enc_time_base",
+                "1:90000",
+                "-movflags",
+                "+faststart",
+            ],
+        },
     }
     _DEFAULT_AUDIO_OPTS: Final[Mapping[str, Any]] = {
         **_DEFAULT_COMMON_OPTS,
         "format": "bestaudio[ext=m4a]/bestaudio",
+        "final_ext": "mp3",
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -45,6 +73,16 @@ class YoutubeDownloader:
             }
         ],
     }
+
+    @classmethod
+    def media_settings(cls, video_id: str) -> bytes:
+        # Exclude logging and transport options that do not affect the output.
+        keys = ("format", "final_ext", "postprocessors", "postprocessor_args")
+        options = [
+            {key: opts.get(key) for key in keys}
+            for opts in (cls._DEFAULT_AUDIO_OPTS, cls._DEFAULT_VIDEO_OPTS)
+        ]
+        return json.dumps([video_id, options], sort_keys=True).encode()
 
     async def download_video(self, video_id: str, output_path: Path) -> None:
         try:
@@ -56,7 +94,7 @@ class YoutubeDownloader:
                 self._DEFAULT_VIDEO_OPTS,
             )
             logger.info("Successfully downloaded video with id %s", video_id)
-        except DownloadError as e:
+        except (DownloadError, OSError) as e:
             error_msg = str(e)
             logger.error("Failed to download video with id %s: %s", video_id, error_msg)
             raise YoutubeDownloaderException(
@@ -73,7 +111,7 @@ class YoutubeDownloader:
                 self._DEFAULT_AUDIO_OPTS,
             )
             logger.info("Successfully downloaded audio with id %s", video_id)
-        except DownloadError as e:
+        except (DownloadError, OSError) as e:
             error_msg = str(e)
             logger.error("Failed to download audio with id %s: %s", video_id, error_msg)
             raise YoutubeDownloaderException(
@@ -92,11 +130,15 @@ class YoutubeDownloader:
         base_opts: Mapping[str, Any],
     ) -> None:
         url = cls._build_download_url(video_id)
-        output_template = str(output_path).replace("%", "%%") + ".%(ext)s"
-        opts = {
-            **base_opts,
-            "outtmpl": output_template,
-        }
-
-        with YoutubeDL(cast("Any", opts)) as ydl:
-            ydl.download([url])
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        # Audio and video can both arrive as WebM. Isolate their intermediates
+        # and publish only completed conversions on the same filesystem.
+        with TemporaryDirectory(dir=output_path.parent) as directory:
+            staged = Path(directory) / output_path.name
+            template = str(staged).replace("%", "%%") + ".%(ext)s"
+            opts = {**base_opts, "outtmpl": template}
+            with YoutubeDL(cast("Any", opts)) as ydl:
+                if ydl.download([url]):
+                    raise DownloadError("Media conversion failed")
+            ext = base_opts["final_ext"]
+            Path(f"{staged}.{ext}").replace(f"{output_path}.{ext}")

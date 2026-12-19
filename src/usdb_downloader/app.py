@@ -4,9 +4,10 @@ import asyncio
 import logging
 import urllib.parse
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from usdb_downloader.console import Console
+from usdb_downloader import media_pair
 from usdb_downloader.parser import Parser
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -14,8 +15,6 @@ from usdb_downloader.youtube_downloader import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from usdb_downloader.console import Console
 
 logger = logging.getLogger(__name__)
@@ -61,27 +60,7 @@ class App:
                 video_id = file.video_id
                 output_path = self._output_dir / file.name / file.name
 
-                with self._console.print_song_step_spinner(
-                    f"Downloading audio and video (ID: {video_id})"
-                ):
-                    results = await asyncio.gather(
-                        self._youtube_downloader.download_audio(
-                            video_id=video_id,
-                            output_path=output_path,
-                        ),
-                        self._youtube_downloader.download_video(
-                            video_id=video_id,
-                            output_path=output_path,
-                        ),
-                        return_exceptions=True,
-                    )
-                    for result in results:
-                        if isinstance(result, BaseException):
-                            raise result
-
-                self._console.print_song_step(
-                    f"Downloading audio and video (ID: {video_id})"
-                )
+                await self._prepare_media(video_id, output_path)
                 self._parser.write_file(file)
                 self._console.print_song_step("Parsed song file")
                 self._search_cover(file.name)
@@ -91,9 +70,43 @@ class App:
             except YoutubeDownloaderException:
                 self._console.print_song_error("Failed to download audio and video")
                 failed += 1
+            except OSError as error:
+                logger.error("Could not save song %s: %s", file.name, error)
+                self._console.print_song_error(f"Failed to save song {file.name}")
+                failed += 1
 
         self._console.print_summary(processed=processed, failed=failed)
         logger.info("Finished application")
+
+    async def _prepare_media(self, video_id: str, base: Path) -> None:
+        if base.parent.is_symlink():
+            raise OSError("Song directory cannot be a symlink")
+        settings = self._youtube_downloader.media_settings(video_id)
+        if await asyncio.to_thread(media_pair.is_current, base, settings):
+            self._console.print_song_step("Reusing verified audio and video")
+            return
+
+        message = f"Downloading audio and video (ID: {video_id})"
+        base.parent.mkdir(parents=True, exist_ok=True)
+        with (
+            self._console.print_song_step_spinner(message),
+            TemporaryDirectory(dir=base.parent) as directory,
+        ):
+            staged = Path(directory) / base.name
+            results = await asyncio.gather(
+                self._youtube_downloader.download_audio(
+                    video_id=video_id, output_path=staged
+                ),
+                self._youtube_downloader.download_video(
+                    video_id=video_id, output_path=staged
+                ),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+            await asyncio.to_thread(media_pair.publish, staged, base.parent, settings)
+        self._console.print_song_step(message)
 
     def _search_cover(self, name: str) -> None:
         encoded_query = urllib.parse.quote(f"{name} Spotify Cover")
