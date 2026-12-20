@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-20
+
+### Changed
+
+- Videos are now saved as MP4 (HEVC, up to 1080p, no sound) instead of WebM.
+- Audio is now saved as M4A (AAC) when available, otherwise as 192 kbps MP3.
+- Songs are now processed one at a time, so only one video is encoded at once.
+- Parsing songs uses less memory, and YouTube metadata is reused between audio and video downloads.
+
+### Added
+
+- Running the tool again keeps media that is already verified and still applies your lyrics and timing edits.
+- If replacing a song fails, the tool tries to restore the old media and song file.
+- If YouTube rejects a download link, the tool retries with fresh metadata.
+
 ## [1.0.0] - 2026-01-02
 
 ### Added
