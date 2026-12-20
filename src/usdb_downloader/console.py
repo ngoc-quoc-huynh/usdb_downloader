@@ -19,13 +19,13 @@ class Console:
 
     def _print(self, *args: Any, **kwargs: Any) -> None:
         if self._enabled:
-            self._console.print(*args, **kwargs)
+            self._console.print(*args, emoji=False, **kwargs)
 
     def print_header(self, input_dir: Any, output_dir: Any, app_version: str) -> None:
         self._print("\n[bold cyan]🎵 USDB Downloader[/bold cyan]")
         self._print(f"[dim]Version: {app_version}[/dim]")
-        self._print(f"[dim]Input directory: {input_dir}[/dim]")
-        self._print(f"[dim]Output directory: {output_dir}[/dim]\n")
+        self._print(f"[dim]Input directory: {escape(str(input_dir))}[/dim]")
+        self._print(f"[dim]Output directory: {escape(str(output_dir))}[/dim]\n")
 
     def print_song_count(self, count: int) -> None:
         if count > 0:
@@ -34,13 +34,15 @@ class Console:
             self._print("[yellow]⚠ No valid song files found to process[/yellow]")
 
     def print_song_start(self, idx: int, total: int, name: str) -> None:
-        self._print(f"[bold]Processing {idx}/{total}:[/bold] [cyan]{name}[/cyan]")
+        self._print(
+            f"[bold]Processing {idx}/{total}:[/bold] [cyan]{escape(name)}[/cyan]"
+        )
 
     def print_song_step(self, message: str) -> None:
-        self._print(f"  ├─ [dim]{message}[/dim]")
+        self._print(f"  ├─ [dim]{escape(message)}[/dim]")
 
     def print_song_success(self, message: str = "Completed") -> None:
-        self._print(f"  └─ [green]✓ {message}[/green]\n")
+        self._print(f"  └─ [green]✓ {escape(message)}[/green]\n")
 
     def print_song_error(self, message: str) -> None:
         self._print(f"  └─ [red]✗ {escape(message)}[/red]\n")
@@ -56,13 +58,13 @@ class Console:
         self._print("\n[yellow]⚠ Interrupted by user[/yellow]")
 
     def print_failure(self, message: str) -> None:
-        self._print(f"\n[red]✗ {message}[/red]")
+        self._print(f"\n[red]✗ {escape(message)}[/red]")
 
     @contextmanager
     def print_song_step_spinner(self, message: str) -> Generator[None]:
         if self._enabled:
             with Live(
-                Spinner("dots", text=f"├─ [dim]{message}[/dim]"),
+                Spinner("dots", text=f"├─ [dim]{escape(message)}[/dim]"),
                 console=self._console,
                 transient=True,
             ):
@@ -71,5 +73,5 @@ class Console:
             yield
 
     def print_search_cover(self, name: str, url: str) -> None:
-        self._print(f"  ├─ [dim]Search for cover for {name}[/dim]")
+        self._print(f"  ├─ [dim]Search for cover for {escape(name)}[/dim]")
         self._print(f"  │   └─ [link={url}]{url}[/link]")

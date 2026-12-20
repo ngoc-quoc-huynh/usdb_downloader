@@ -35,17 +35,19 @@ class SongRun:
 
         self.extension = "mp3"
 
-        async def audio(video_id: str, output_path: Path) -> Path:
+        async def audio(video_id: str, output_path: Path, info: object = None) -> Path:
             path = Path(f"{output_path}.{self.extension}")
             path.write_bytes(b"audio-" + video_id.encode())
             return path
 
-        async def video(video_id: str, output_path: Path) -> None:
+        async def video(video_id: str, output_path: Path, info: object = None) -> None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.with_name(output_path.name + ".mp4").write_bytes(
                 b"video-" + video_id.encode()
             )
 
+        self.extract = AsyncMock(return_value=({}, {}))
+        monkeypatch.setattr(YoutubeDownloader, "extract_pair", self.extract)
         self.audio = AsyncMock(side_effect=audio)
         self.video = AsyncMock(side_effect=video)
         monkeypatch.setattr(YoutubeDownloader, "download_audio", self.audio)
@@ -83,6 +85,7 @@ async def test_audio_extension_is_published_and_reused(
     headers = song_run.text_path.read_text(encoding="utf-8").splitlines()
     assert f"#MP3:{audio.name}" in headers
     assert f"#AUDIO:{audio.name}" in headers
+    assert song_run.extract.await_count == 1
     assert song_run.audio.await_count == 1
     assert song_run.video.await_count == 1
 
@@ -250,18 +253,28 @@ async def test_damaged_media_downloads_new_pair(song_run: SongRun, damage: str) 
 
 
 @pytest.mark.asyncio
-async def test_partial_failure_preserves_previous_song(song_run: SongRun) -> None:
+@pytest.mark.parametrize("failure", ["extraction", "video"])
+async def test_partial_failure_preserves_previous_song(
+    song_run: SongRun, failure: str
+) -> None:
     await song_run.run()
     song_run.cover_path.write_bytes(b"existing cover")
     old_text = song_run.text_path.read_bytes()
     song_run.write_song(video_id="eQw4w9WgXcQ", lyric="Updated")
-    song_run.video.side_effect = YoutubeDownloaderException("Video failed")
+    step = song_run.extract if failure == "extraction" else song_run.video
+    step.side_effect = YoutubeDownloaderException("Download failed")
     await song_run.run()
 
     assert song_run.audio_path.read_bytes() == b"audio-dQw4w9WgXcQ"
     assert song_run.video_path.read_bytes() == b"video-dQw4w9WgXcQ"
     assert song_run.text_path.read_bytes() == old_text
     assert song_run.cover_path.read_bytes() == b"existing cover"
+    assert (
+        media_pair.cached_audio(
+            song_run.base, YoutubeDownloader.media_settings("dQw4w9WgXcQ")
+        )
+        == song_run.audio_path
+    )
     assert song_run.console.print_search_cover.call_count == 1
     song_run.console.print_summary.assert_called_with(processed=0, failed=1)
 

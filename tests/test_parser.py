@@ -377,7 +377,36 @@ def test_parse_file_returns_none_when_video_id_is_missing(
         ("#VIDEO:v=dQw4w9WgXcQ", "dQw4w9WgXcQ"),
         ("#VIDEO:a=dQw4w9WgXcQ, other properties", "dQw4w9WgXcQ"),
         ("#VIDEO: no id here", None),
+        ("#VIDEO:  v=-Ab_cd1234_, other properties", "-Ab_cd1234_"),
+        ("#VIDEO:https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=15", "dQw4w9WgXcQ"),
+        ("#VIDEO:other=1;v=dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+        ("#VIDEO:v=fWNaR-rxAicMORE", None),
+        ("#VIDEO:a=fWNaR-rxAic_", None),
+        ("#VIDEO:data=fWNaR-rxAic", None),
+        ("#VIDEO:foo_v=fWNaR-rxAic", None),
+        ("#VIDEO:v=short", None),
     ],
 )
 def test_extract_video_id(line: str, expected: str | None) -> None:
     assert Parser._extract_video_id(line) == expected
+
+
+def test_source_scan_matches_parser_and_reloads_current_song(
+    parser: Parser, input_path: Path
+) -> None:
+    valid = input_path / "Song.txt"
+    valid.write_text(
+        "#VIDEO:v=invalid\n  #VIDEO:v=dQw4w9WgXcQ\n: old", encoding="utf-8"
+    )
+    (input_path / "Invalid.txt").write_text(
+        "#VIDEO:v=dQw4w9WgXcQ\n#VIDEO:invalid", encoding="utf-8"
+    )
+    broken = input_path / "Broken.txt"
+    broken.write_bytes(b"#VIDEO:v=dQw4w9WgXcQ\n\xff")
+    errors: list[Path] = []
+    assert list(parser.iter_sources(on_error=errors.append)) == [valid]
+    assert errors == [broken]
+    valid.write_text("#VIDEO:v=eQw4w9WgXcQ\n: new", encoding="utf-8")
+    song = parser.read_song(valid)
+    assert song.video_id == "eQw4w9WgXcQ"
+    assert song.lyrics == [": new"]

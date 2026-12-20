@@ -14,8 +14,14 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
 
+class SongReadError(OSError):
+    """A previously scanned song can no longer be loaded."""
+
+
 class Parser:
-    _ID_PATTERN: Final[re.Pattern[str]] = re.compile(r"(?:a=|v=)([A-Za-z0-9_-]{11})")
+    _ID_PATTERN: Final[re.Pattern[str]] = re.compile(
+        r"(?:^|[:?&,;|#\s])[av]=([A-Za-z0-9_-]{11})(?=$|[?&,;|#\s])"
+    )
 
     def __init__(self, input_dir: Path, output_dir: Path) -> None:
         self._input_dir = input_dir
@@ -31,6 +37,32 @@ class Parser:
         *,
         on_error: Callable[[Path], None] | None = None,
     ) -> Generator[File]:
+        yield from self._scan(self._parse_file, on_error)
+
+    def iter_sources(
+        self, *, on_error: Callable[[Path], None] | None = None
+    ) -> Generator[Path]:
+        """Count valid songs without keeping headers or lyrics in memory."""
+
+        def scan_video(path: Path) -> Path | None:
+            song = self._parse_file(path, video_only=True)
+            return path if song else None
+
+        yield from self._scan(scan_video, on_error)
+
+    def read_song(self, path: Path) -> File:
+        # Re-read the ID together with the lyrics in case the input changed.
+        try:
+            song = self._parse_file(path)
+        except (OSError, UnicodeError) as error:
+            raise SongReadError(path) from error
+        if song is None:
+            raise SongReadError(path)
+        return song
+
+    def _scan[T](
+        self, read: Callable[[Path], T | None], on_error: Callable[[Path], None] | None
+    ) -> Generator[T]:
         if not self._input_dir.exists():
             logger.warning("Input directory %s is missing", self._input_dir)
             return
@@ -40,13 +72,13 @@ class Parser:
         count = 0
         for path in self._input_dir.glob("*.txt"):
             try:
-                song = self._parse_file(path)
+                song = read(path)
             except (OSError, UnicodeError) as error:
                 logger.warning("Failed to read file %s: %s", path, error)
                 if on_error is not None:
                     on_error(path)
                 continue
-            if song:
+            if song is not None:
                 yield song
                 count += 1
 
@@ -70,7 +102,7 @@ class Parser:
             output_file,
         )
 
-    def _parse_file(self, path: Path) -> File | None:
+    def _parse_file(self, path: Path, *, video_only: bool = False) -> File | None:
         name = path.stem
         video_id: str | None = None
         headers: dict[str, str] = {}
@@ -80,23 +112,24 @@ class Parser:
 
         with path.open("r", encoding="utf-8") as src:
             for raw_line in src:
-                line = raw_line.rstrip("\n").lstrip()
-
-                if not line or line.startswith(("#MP3", "#COVER")):
+                line = raw_line.lstrip()
+                if line.startswith("#VIDEO:"):
+                    video_id = self._extract_video_id(line)
                     continue
-
-                match line:
-                    case l if l.startswith("#VIDEO:"):
-                        video_id = self._extract_video_id(l)
-                    case s if s.startswith("#"):
-                        key, _, value = s[1:].partition(":")
-                        headers[key.strip()] = value.strip()
-                    case _:
-                        lyrics.append(line)
+                if video_only or not line or line.startswith(("#MP3", "#COVER")):
+                    continue
+                if line.startswith("#"):
+                    key, _, value = line[1:].partition(":")
+                    headers[key.strip()] = value.strip()
+                else:
+                    lyrics.append(line.rstrip("\n"))
 
         if video_id is None:
             logger.warning("File %s is missing video id", name)
             return None
+
+        if video_only:
+            return File(name=name, video_id=video_id)
 
         headers["COVER"] = f"{name}.jpg"
         headers["MP3"] = f"{name}.mp3"
