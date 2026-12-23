@@ -235,7 +235,7 @@ def test_one_live_footer_spans_download_failure_cache_and_save() -> None:
         console.print_song_success()
         assert "100%" in render().plain
         live.assert_called_once()
-    console.print_summary(1, 1)
+    console.print_summary(1, failures=[("Song.txt", "Failed")])
     assert "Downloaded: 0  ·  Cached: 1" in output.getvalue()
     assert "Average" not in output.getvalue()
 
@@ -289,7 +289,7 @@ def test_cached_and_failed_songs_count_without_skewing_batch_eta() -> None:
         console.print_song_success()
         console.print_song_start(5, 5, "Last")
         console.print_song_success()
-        console.print_summary(processed=4, failed=1)
+        console.print_summary(4, failures=[("Song.txt", "Failed")])
         summary = output.getvalue().split("Summary:")[-1]
         assert "Overall" not in summary
         assert "Successful: 4" in summary and "Failed: 1" in summary

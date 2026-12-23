@@ -75,7 +75,7 @@ class App:
 
         files = list(
             self._parser.iter_sources(
-                on_read_error=on_file_error,
+                on_error=on_file_error,
                 on_skip=lambda path: skipped.append(path.name),
             )
         )

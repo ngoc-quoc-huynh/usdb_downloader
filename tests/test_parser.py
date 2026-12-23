@@ -77,7 +77,7 @@ def test_iter_files_reports_decode_error_and_continues(
     _create_test_file(valid_path, "#VIDEO:v=dQw4w9WgXcQ")
     errors: list[Path] = []
 
-    files = list(parser.iter_files(on_error=errors.append))
+    files = list(parser.iter_files(on_error=lambda path, _: errors.append(path)))
 
     assert [file.name for file in files] == ["Valid"]
     assert errors == [unreadable_path]
@@ -404,7 +404,8 @@ def test_source_scan_matches_parser_and_reloads_current_song(
     broken = input_path / "Broken.txt"
     broken.write_bytes(b"#VIDEO:v=dQw4w9WgXcQ\n\xff")
     errors: list[Path] = []
-    assert list(parser.iter_sources(on_error=errors.append)) == [valid]
+    sources = parser.iter_sources(on_error=lambda path, _: errors.append(path))
+    assert list(sources) == [valid]
     assert errors == [broken]
     valid.write_text("#VIDEO:v=eQw4w9WgXcQ\n: new", encoding="utf-8")
     song = parser.read_song(valid)

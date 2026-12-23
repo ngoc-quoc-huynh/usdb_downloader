@@ -16,7 +16,7 @@ from rich.text import Text
 from usdb_downloader.progress import BatchProgress, Track
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Sequence
 
     from usdb_downloader.progress import ProgressCallback
 
@@ -282,18 +282,15 @@ class Console:
     def print_summary(
         self,
         processed: int,
-        failed: int = 0,
         *,
-        failures: list[tuple[str, str]] | None = None,
-        skipped: list[str] | None = None,
+        failures: Sequence[tuple[str, str]] = (),
+        skipped: Sequence[str] = (),
     ) -> None:
-        if failures is not None:
-            failed = len(failures)
         self._print("[bold]Summary:[/bold]")
         self._print(f"  [green]✓ Successful: {processed}[/green]")
-        style = "red" if failed else "default"
-        mark = "✗ " if failed else ""
-        self._print(Text(f"  {mark}Failed: {failed}", style=style))
+        style = "red" if failures else "default"
+        mark = "✗ " if failures else ""
+        self._print(Text(f"  {mark}Failed: {len(failures)}", style=style))
         if self._batch:
             batch = self._batch
             self._print(
