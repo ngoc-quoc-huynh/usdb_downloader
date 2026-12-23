@@ -23,6 +23,12 @@ keeps the original lyrics and timing.
    docker compose run --rm --build usdb-downloader
    ```
 
+   Progress is shown while it runs. Encoding the video usually takes the
+   longest. At the end, a summary lists:
+
+   - **Failed songs**, with the reason for each.
+   - **Skipped** files, which have no valid YouTube ID.
+
 4. Copy the finished folders from `songs/output/` into your UltraStar Deluxe
    songs directory.
 

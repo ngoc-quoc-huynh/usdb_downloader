@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import logging
 from io import StringIO
+from unittest.mock import patch
 
 from rich.console import Console as RichConsole
 
-from usdb_downloader.console import Console
+from usdb_downloader.console import Console, _batch_line, _transfer_line
+from usdb_downloader.main import _TerminalFormatter
+from usdb_downloader.progress import BatchProgress, Track
 
 
 def test_print_song_error_displays_markup_like_filename_literally() -> None:
@@ -29,3 +33,266 @@ def test_song_names_and_paths_are_literal() -> None:
     console.print_failure(name)
 
     assert output.getvalue().count(name) == 5
+
+
+def test_transfer_metrics_fit_terminal_and_omit_unknown_values() -> None:
+    wide = _transfer_line("video", "downloading", 42.9, 2**20, 65, 80).plain
+    assert "42%" in wide
+    assert "1.00 MiB/s" in wide
+    assert "ETA 01:05" in wide
+    assert len(wide) <= 80
+    narrow = _transfer_line("audio", "downloading", 50, 2**20, 0, 40).plain
+    assert "50%" in narrow and "ETA 00:00" in narrow
+    assert len(narrow) <= 40
+    unknown = _transfer_line("video", "downloading", None, None, None, 80)
+    assert unknown.plain.endswith("Video    Downloading")
+
+
+def test_encoding_shows_playback_speed_and_its_own_eta() -> None:
+    line = _transfer_line("video", "encoding", 25, 0.5, 90, 80).plain
+    assert "Encoding     25%" in line
+    download = _transfer_line("audio", "downloading", 50, 2**20, 90, 80).plain
+    for column in ("%", "█", "ETA"):
+        assert line.index(column) == download.index(column)
+    assert "0.50x  ETA 01:30" in line
+    assert "MiB/s" not in line
+
+
+def test_redirected_progress_only_prints_stage_changes() -> None:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(file=output, force_interactive=False)
+    with console.download_progress("example") as update:
+        assert update is not None
+        update("audio", "downloading", 10, None, None)
+        update("video", "downloading", 30, None, None)
+        update("audio", "downloading", 95, None, None)
+        update("video", "processing", None, None, None)
+    assert output.getvalue().count("Downloading") == 2
+    assert "Video  Processing" in output.getvalue()
+    assert "\x1b" not in output.getvalue()
+
+
+@patch.dict("os.environ", TERM="xterm")
+def test_live_progress_keeps_both_tracks_and_clears_transfer_estimates() -> None:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(
+        file=output,
+        force_terminal=True,
+        force_interactive=True,
+        width=80,
+        color_system=None,
+    )
+    with console.download_progress("example") as update:
+        assert update is not None
+        update("audio", "finished", 100, None, None)
+        update("video", "downloading", 45, 2**20, 12)
+        update("video", "processing", None, None, None)
+    result = output.getvalue()
+    assert "Audio    ✓ Finished" in result
+    assert "Video    Processing" in result
+    assert "ETA" not in result.split("Video    Processing")[-1]
+    assert "Media ready in" in result
+
+
+def test_disabled_progress_skips_hooks() -> None:
+    with Console(enabled=False).download_progress("example") as update:
+        assert update is None
+
+
+def test_slow_audio_sets_lower_bound_on_batch_eta() -> None:
+    console = Console(True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=80)
+    with (
+        patch("usdb_downloader.console.Live") as live,
+        patch("usdb_downloader.console.monotonic", return_value=0) as clock,
+    ):
+        console.print_song_count(2)
+        console.print_song_start(1, 2, "Song")
+        with console.batch_progress(), console.download_progress("demo") as update:
+            assert update is not None
+            render = live.call_args.kwargs["get_renderable"]
+            clock.return_value = 20
+            update("audio", "downloading", 20, 20000, 120)
+            update("video", "encoding", 80, 1, 5)
+            assert "ETA ~04:20" in render().plain
+            update("video", "finished", 100, None, None)
+            assert "ETA ~04:20" in render().plain
+
+
+def test_terminal_controls_are_escaped_in_song_output() -> None:
+    output = StringIO()
+    console = Console(True)
+    console._console = RichConsole(file=output, force_terminal=False, width=200)
+    name = "Title\x1b[31m\nFake\r\x9b\u202e[bold]Song[/bold]"
+    console.print_song_start(1, 1, name)
+    console.print_song_error(name)
+    console.print_summary(0, failures=[(name, "Failed")])
+    assert (
+        output.getvalue().count(r"Title\x1b[31m\nFake\r\x9b\u202e[bold]Song[/bold]")
+        == 3
+    )
+
+
+def test_long_eta_fits_narrow_terminal() -> None:
+    for width in (32, 40, 56, 76, 80):
+        line = _transfer_line("video", "encoding", 50, 0.72, 3700, width)
+        assert len(line.plain) <= width
+        assert "1:01:40" in line.plain
+
+
+def test_verbose_logging_keeps_filename_on_one_line() -> None:
+    record = logging.LogRecord(
+        "test", logging.INFO, "", 1, "Song %s", ("A\nB\x1b",), None
+    )
+    assert _TerminalFormatter().format(record) == r"Song A\nB\x1b"
+
+
+def test_skips_are_separate_from_failures_and_safe_to_display() -> None:
+    output = StringIO()
+    console = Console(True)
+    console._console = RichConsole(file=output, force_terminal=False, width=100)
+    console.print_summary(0, failures=[], skipped=["[red]No ID\n.txt"])
+    result = output.getvalue()
+    assert "Failed: 0" in result and "Failed songs" not in result
+    assert "Skipped (1)" in result and "Missing or invalid YouTube ID" in result
+    assert r"[red]No ID\n.txt" in result
+
+
+def test_summary_lists_every_failed_filename_and_reason_literally() -> None:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(file=output, force_interactive=False, width=100)
+    failures = [
+        ("[bold]Song[/bold] :smile:.txt", "Invalid UTF-8 text"),
+        ("Other.txt", "Video download failed (HTTP 403)"),
+    ]
+    console.print_summary(0, failures=failures)
+    summary = output.getvalue()
+    assert "Failed: 2" in summary
+    for name, reason in failures:
+        assert f"{name} — {reason}" in summary
+    assert "Overall" not in summary
+
+
+def test_live_batch_progress_advances_across_tracks_and_retries() -> None:
+    console = Console(enabled=True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=80)
+    console.print_song_count(10)
+    console.print_song_start(4, 10, "Example")
+    with (
+        patch("usdb_downloader.console.Live") as live,
+        console.download_progress("example") as update,
+    ):
+        assert update is not None
+        render = live.call_args.kwargs["get_renderable"]
+        assert "30.0%" in render().plain
+        update("audio", "finished", 100, None, None)
+        update("video", "downloading", 50, None, None)
+        assert "31.5%" in render().plain
+        update("video", "retrying", None, None, None)
+        update("video", "downloading", 10, None, None)
+        assert "31.5%" in render().plain
+        update("video", "encoding", 50, 0.5, 120)
+        rows = render().plain.splitlines()
+        assert "Elapsed" in rows[-3]
+        assert rows[-2] == ""
+        overall = rows[-1]
+        assert "35.9%" in overall and "3/10 done" in overall
+        assert "█" in overall and "─" in overall
+        update("video", "finished", 100, None, None)
+        assert "39.9%" in render().plain
+
+
+def test_overall_bar_fits_narrow_terminal_and_reserves_completion() -> None:
+    batch = BatchProgress(total=10, started=0, index=10)
+    batch.saving = True
+    line = _batch_line(batch, width=40).plain
+    assert "99.9%" in line and "█" in line
+    assert len(line) <= 40
+
+
+def test_one_live_footer_spans_download_failure_cache_and_save() -> None:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(file=output, force_interactive=True, width=80)
+    console.print_song_count(2)
+    with patch("usdb_downloader.console.Live") as live, console.batch_progress():
+        render = live.call_args.kwargs["get_renderable"]
+        assert live.call_args.kwargs["transient"]
+        console.print_song_start(1, 2, "First")
+        with console.download_progress("example") as update:
+            assert update is not None
+            update("video", "downloading", 50, None, None)
+            assert "Overall" in render().plain.splitlines()[-1]
+        console.print_song_error("Download failed")
+        assert "50.0%" in render().plain
+        console.print_song_start(2, 2, "Cached")
+        assert "50.0%" in render().plain
+        with console.print_song_step_spinner("Saving song files"):
+            assert "99.5%" in render().renderables[-1].plain
+        console.print_song_success()
+        assert "100%" in render().plain
+        live.assert_called_once()
+    console.print_summary(1, 1)
+    assert "Downloaded: 0  ·  Cached: 1" in output.getvalue()
+    assert "Average" not in output.getvalue()
+
+
+def test_batch_eta_uses_encoding_time_then_completed_song_average() -> None:
+    batch = BatchProgress(total=10, started=0, song_started=0)
+    with patch("usdb_downloader.console.monotonic", return_value=120):
+        assert "Estimating" in _batch_line(batch).plain
+        # Two minutes elapsed and three left implies five minutes per song.
+        assert (
+            "ETA ~48:00"
+            in _batch_line(batch, tracks={"video": Track("encoding", 40, 1, 180)}).plain
+        )
+        batch.index = 4
+        batch.samples = 3
+        batch.sample_seconds = 1800
+        assert "30%  3/10 done  ETA ~1:08:00" in _batch_line(batch).plain
+        assert (
+            "ETA ~1:03:00"
+            in _batch_line(batch, tracks={"video": Track("encoding", 40, 1, 180)}).plain
+        )
+        batch.index = 10
+        assert (
+            "ETA ~03:00"
+            in _batch_line(batch, tracks={"video": Track("encoding", 40, 1, 180)}).plain
+        )
+        batch.saving = True
+        assert "ETA" not in _batch_line(batch).plain
+
+
+def test_cached_and_failed_songs_count_without_skewing_batch_eta() -> None:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(file=output, force_interactive=False)
+    with patch("usdb_downloader.console.monotonic") as clock:
+        clock.return_value = 0
+        console.print_song_count(5)
+        console.print_song_start(1, 5, "Cached")
+        console.print_song_success()
+        console.print_song_start(2, 5, "Failed")
+        with console.download_progress("example"):
+            clock.return_value = 5
+        console.print_song_error("Download failed")
+        console.print_song_start(3, 5, "Downloaded")
+        with console.download_progress("example"):
+            clock.return_value = 125
+        console.print_song_success()
+        console.print_song_start(4, 5, "Next")
+        assert "40%  2/5 done  Estimating" in output.getvalue()
+        assert "60%  3/5 done  ETA ~04:00" in output.getvalue()
+        console.print_song_success()
+        console.print_song_start(5, 5, "Last")
+        console.print_song_success()
+        console.print_summary(processed=4, failed=1)
+        summary = output.getvalue().split("Summary:")[-1]
+        assert "Overall" not in summary
+        assert "Successful: 4" in summary and "Failed: 1" in summary
+        assert "Downloaded: 1  ·  Cached: 3" in summary
+        assert "Total time: 02:05" in summary
+        assert "Average per downloaded song: 02:00" in summary

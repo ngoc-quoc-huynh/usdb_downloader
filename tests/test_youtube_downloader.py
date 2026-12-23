@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.utils import DownloadError, ExtractorError
 
+from usdb_downloader.encoding_progress import EncodingProgress
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
     YoutubeDownloaderException,
@@ -175,9 +177,12 @@ async def test_failed_conversion_keeps_previous_video(
     instance.process_ie_result.side_effect = None
     instance.process_ie_result.return_value = None
 
-    with pytest.raises(YoutubeDownloaderException, match="Media conversion failed"):
+    with pytest.raises(
+        YoutubeDownloaderException, match="Media conversion failed"
+    ) as failure:
         await youtube_downloader.download_video(video_id, output_path)
 
+    assert failure.value.reason == "Video conversion failed"
     assert previous.read_bytes() == b"previous"
     assert list(output_path.parent.iterdir()) == [previous]
 
@@ -216,6 +221,116 @@ async def test_download_audio_correctly(
     yt_dlp_instance.process_ie_result.assert_called_once_with(
         {"id": video_id}, download=True
     )
+
+
+@pytest.mark.asyncio
+async def test_progress_reports_download_processing_and_published_file(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+) -> None:
+    instance = mock_yt_dlp.return_value
+    instance.__enter__.return_value = instance
+    finish = instance.process_ie_result.side_effect
+    events: list[tuple[str, str, float | None, float | None, float | None]] = []
+
+    def report(
+        kind: str,
+        stage: str,
+        percent: float | None,
+        speed: float | None,
+        eta: float | None,
+    ) -> None:
+        if stage == "finished":
+            assert output_path.with_suffix(".m4a").exists()
+        events.append((kind, stage, percent, speed, eta))
+
+    def process(info: dict[str, str], *, download: bool) -> dict[str, str]:
+        opts = mock_yt_dlp.call_args.args[0]
+        hook = opts["progress_hooks"][0]
+        hook(
+            {
+                "status": "downloading",
+                "downloaded_bytes": 25,
+                "total_bytes_estimate": 100,
+                "speed": 10,
+                "eta": 8,
+            }
+        )
+        hook(
+            {
+                "status": "downloading",
+                "downloaded_bytes": float("nan"),
+                "total_bytes": 0,
+                "speed": -1,
+                "eta": "unknown",
+            }
+        )
+        hook({"status": "finished"})
+        opts["postprocessor_hooks"][0]({"status": "started"})
+        return finish(info, download=download)
+
+    instance.process_ie_result.side_effect = process
+    await youtube_downloader.download_audio(video_id, output_path, on_progress=report)
+    assert events == [
+        ("audio", "downloading", 25.0, 10.0, 8.0),
+        ("audio", "downloading", None, None, None),
+        ("audio", "processing", None, None, None),
+        ("audio", "processing", None, None, None),
+        ("audio", "finished", 100.0, None, None),
+    ]
+
+
+def test_encoding_reports_live_progress_before_ffmpeg_finishes(tmp_path: Path) -> None:
+    received = Event()
+
+    def signal(*_: object) -> None:
+        received.set()
+
+    report = MagicMock(side_effect=signal)
+    progress = EncodingProgress(tmp_path / "progress.log", report)
+    progress.path.write_text(
+        "out_time_us=5000000\nspeed=0.25x\nprogress=continue\n"
+        "out_time_us=30000000\nspeed= 0.5x\nprogress=continue\n"
+        "out_time_us=35000000\n"
+    )
+    progress.start(120)
+    try:
+        assert received.wait(timeout=5)
+        report.assert_called_with("video", "encoding", 25, 0.5, 180)
+    finally:
+        progress.stop()
+
+
+def test_encoding_handles_unknown_duration_and_speed(tmp_path: Path) -> None:
+    report = MagicMock()
+    progress = EncodingProgress(tmp_path / "progress.log", report)
+    progress.path.write_text("out_time_us=9000000\nspeed=N/A\nprogress=continue\n")
+    progress.start(None)
+    progress.stop()
+    report.assert_not_called()
+    progress.start(8)
+    progress.stop()
+    report.assert_called_with("video", "encoding", 99, None, None)
+
+
+@pytest.mark.asyncio
+async def test_progress_reports_failure_without_finishing(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+) -> None:
+    instance = mock_yt_dlp.return_value
+    instance.__enter__.return_value = instance
+    instance.process_ie_result.side_effect = DownloadError("Conversion failed")
+    report = MagicMock()
+    with pytest.raises(YoutubeDownloaderException):
+        await youtube_downloader.download_video(
+            video_id, output_path, on_progress=report
+        )
+    report.assert_called_once_with("video", "failed", None, None, None)
 
 
 @pytest.mark.asyncio
@@ -435,7 +550,11 @@ async def test_403_refreshes_only_failed_stream_in_clean_staging(
         ),
         patch("usdb_downloader.youtube_downloader.asyncio.sleep") as sleep,
     ):
-        audio = await youtube_downloader.download_pair(video_id, output_path)
+        report = MagicMock()
+        audio = await youtube_downloader.download_pair(
+            video_id, output_path, on_progress=report
+        )
+        report.assert_any_call("video", "retrying", None, None, None)
         assert extract.call_count == 2
         for request in extract.call_args_list:
             assert request.args == (f"https://www.youtube.com/watch?v={video_id}",)
@@ -480,9 +599,10 @@ async def test_media_retries_are_bounded(
             side_effect=HTTPError(MagicMock(status=status, reason="test")),
         ) as transfer,
         patch("usdb_downloader.youtube_downloader.asyncio.sleep"),
-        pytest.raises(YoutubeDownloaderException),
+        pytest.raises(YoutubeDownloaderException) as failure,
     ):
         await youtube_downloader.download_audio(video_id, output_path)
+    assert failure.value.reason == f"Audio download failed (HTTP {status})"
     assert extraction.call_count == transfer.call_count == attempts
     assert not list(output_path.parent.iterdir())
 
@@ -551,6 +671,26 @@ async def test_wrapped_extractor_403_is_not_a_media_retry(
     extract.assert_called_once()
     transfer.assert_not_called()
     sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pair_reports_both_safe_failure_reasons(
+    youtube_downloader: YoutubeDownloader, video_id: str, output_path: Path
+) -> None:
+    youtube_downloader.extract_pair = AsyncMock(return_value=({}, {}))
+    youtube_downloader.download_audio = AsyncMock(
+        side_effect=YoutubeDownloaderException(
+            "private URL", reason="Audio download failed"
+        )
+    )
+    youtube_downloader.download_video = AsyncMock(
+        side_effect=YoutubeDownloaderException(
+            "private URL", reason="Video conversion failed"
+        )
+    )
+    with pytest.raises(YoutubeDownloaderException) as failure:
+        await youtube_downloader.download_pair(video_id, output_path)
+    assert failure.value.reason == "Audio download failed · Video conversion failed"
 
 
 @pytest.mark.asyncio

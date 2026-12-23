@@ -1,21 +1,179 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from math import floor
+from threading import Lock
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console as RichConsole
+from rich.console import Group
 from rich.live import Live
-from rich.markup import escape
+from rich.markup import escape as escape_markup
 from rich.spinner import Spinner
+from rich.text import Text
+
+from usdb_downloader.progress import BatchProgress, Track
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
+
+    from usdb_downloader.progress import ProgressCallback
+
+_COMPACT_WIDTH = 56
+_ALIGNED_WIDTH = 76
+_BAR_WIDTH = 22
+
+
+def safe_text(value: str) -> str:
+    """Keep control characters visible without letting them affect the terminal."""
+    return "".join(ch if ch.isprintable() else repr(ch)[1:-1] for ch in value)
+
+
+def escape(value: str) -> str:
+    return escape_markup(safe_text(value))
+
+
+def _duration(seconds: float) -> str:
+    minutes, seconds_left = divmod(int(seconds), 60)
+    if minutes >= 60:
+        return f"{minutes // 60}:{minutes % 60:02}:{seconds_left:02}"
+    return f"{minutes:02}:{seconds_left:02}"
+
+
+def _bar(percent: float, available: int) -> Text:
+    # Eighth-cell increments keep small changes visible on long queues.
+    cells = min(32, available - 2)
+    if cells < 4:
+        return Text("  ")
+    full, part = divmod(floor(percent * cells * 8 / 100), 8)
+    filled = "█" * full + " ▏▎▍▌▋▊▉"[part].strip()
+    bar = Text(f" {filled}", style="cyan")
+    bar.append("─" * (cells - len(filled)) + " ", style="dim")
+    return bar
+
+
+def _batch_line(
+    batch: BatchProgress, width: int = 0, tracks: dict[str, Track] | None = None
+) -> Text:
+    now = monotonic()
+    if batch.done == batch.total:
+        elapsed = _duration(now - batch.started)
+        line = Text("  Overall  100%", style="bold white")
+        line.append(_bar(100, width - len(line) - len(elapsed) - 8))
+        line.append(f"Elapsed {elapsed}", style="default")
+        return line
+
+    percent = batch.percent
+    label = f"{floor(percent * 10) / 10:.1f}" if width else str(int(percent))
+    compact = 0 < width < _COMPACT_WIDTH
+    prefix = "Overall " if compact else "  └─ Overall  "
+    if width >= _ALIGNED_WIDTH:
+        label = label.rjust(29 - len(prefix))
+    line = Text(f"{prefix}{label}%", style="bold white")
+    detail = Text() if compact else Text(f"{batch.done}/{batch.total} done  ")
+    eta = batch.eta(now, tracks)
+    if eta is not None:
+        detail.append(f"ETA ~{_duration(eta)}", "cyan")
+    elif not batch.saving:
+        detail.append("Estimating…")
+    reserved = 13 if compact else 21 + 2 * len(str(batch.total))
+    available = (
+        min(_BAR_WIDTH, width - len(line) - reserved)
+        if width >= _ALIGNED_WIDTH
+        else width - len(prefix) - 5 - reserved
+    )
+    line.append(_bar(percent, available))
+    if not width or len(line) + len(detail) <= width:
+        line.append(detail)
+    return line
+
+
+def _transfer_line(
+    kind: str,
+    stage: str,
+    percent: float | None,
+    speed: float | None,
+    eta: float | None,
+    width: int,
+) -> Text:
+    compact = width < _COMPACT_WIDTH
+    prefix = f"{kind.title()} " if compact else f"  │  {kind.title():7}  "
+    line = Text(prefix)
+    if stage not in ("downloading", "encoding"):
+        style = {"finished": "green", "failed": "red"}.get(stage, "cyan")
+        line.append("✓ Finished" if stage == "finished" else stage.capitalize(), style)
+        return line
+
+    action = stage.capitalize()
+    if width < 36:
+        action = "Download" if stage == "downloading" else "Encode"
+    line.append(action if compact or percent is None else action.ljust(11))
+    if percent is not None:
+        line.append(f" {int(percent):3}%", "bold cyan")
+    timing = f"  ETA {_duration(eta)}" if eta is not None else ""
+    if len(line) + len(timing) > width and eta is not None:
+        timing = f" {_duration(eta)}"
+    rate = ""
+    if speed and not compact:
+        value = (
+            f"{speed:.2f}x" if stage == "encoding" else f"{speed / 1024**2:.2f} MiB/s"
+        )
+        rate = f"{value:>11}"
+    if percent is not None and not compact:
+        available = width - len(line) - max(11, len(rate)) - 13
+        line.append(_bar(percent, min(_BAR_WIDTH, available)))
+    if rate and len(line) + len(rate) + len(timing) <= width:
+        line.append(rate)
+    if len(line) + len(timing) <= width:
+        line.append(timing)
+    line.truncate(width)
+    return line
 
 
 class Console:
     def __init__(self, enabled: bool) -> None:
-        self._console = RichConsole()
+        self._console = RichConsole(highlight=False)
         self._enabled = enabled
+        self._batch: BatchProgress | None = None
+        self._live: Live | None = None
+        self._activity: Callable[[], Text | Group] | None = None
+
+    def _render(self) -> Text | Group:
+        activity = self._activity
+        if activity:
+            return activity()
+        if self._batch:
+            return Text.assemble("\n", _batch_line(self._batch, self._console.width))
+        return Text()
+
+    @contextmanager
+    def batch_progress(self) -> Generator[None]:
+        if not self._batch or not self._enabled or not self._console.is_interactive:
+            yield
+            return
+        with Live(
+            console=self._console, get_renderable=self._render, transient=True
+        ) as live:
+            self._live = live
+            try:
+                yield
+            finally:
+                self._live = None
+
+    @contextmanager
+    def _show(self, render: Callable[[], Text | Group]) -> Generator[None]:
+        if self._live is None:
+            with Live(console=self._console, get_renderable=render, transient=True):
+                yield
+            return
+        self._activity = render
+        try:
+            self._live.refresh()
+            yield
+        finally:
+            self._activity = None
+            self._live.refresh()
 
     def _print(self, *args: Any, **kwargs: Any) -> None:
         if self._enabled:
@@ -23,35 +181,142 @@ class Console:
 
     def print_header(self, input_dir: Any, output_dir: Any, app_version: str) -> None:
         self._print("\n[bold cyan]🎵 USDB Downloader[/bold cyan]")
-        self._print(f"[dim]Version: {app_version}[/dim]")
-        self._print(f"[dim]Input directory: {escape(str(input_dir))}[/dim]")
-        self._print(f"[dim]Output directory: {escape(str(output_dir))}[/dim]\n")
+        self._print(f"Version: {escape(app_version)}")
+        self._print(f"Input directory: {escape(str(input_dir))}")
+        self._print(f"Output directory: {escape(str(output_dir))}\n")
 
     def print_song_count(self, count: int) -> None:
+        self._batch = BatchProgress(count, monotonic()) if count else None
+        if self._batch:
+            self._batch.song_started = self._batch.started
         if count > 0:
-            self._print(f"[green]✓ Found {count} song(s) to process[/green]\n")
+            noun = "song" if count == 1 else "songs"
+            self._print(f"[bold]Found {count} {noun} to process[/bold]\n")
         else:
             self._print("[yellow]⚠ No valid song files found to process[/yellow]")
 
     def print_song_start(self, idx: int, total: int, name: str) -> None:
+        if self._batch:
+            self._batch.start_song(idx, monotonic())
         self._print(
             f"[bold]Processing {idx}/{total}:[/bold] [cyan]{escape(name)}[/cyan]"
         )
+        if self._batch and not self._console.is_interactive:
+            self._print(_batch_line(self._batch))
 
     def print_song_step(self, message: str) -> None:
-        self._print(f"  ├─ [dim]{escape(message)}[/dim]")
+        self._print(f"  ├─ {escape(message)}")
+
+    @contextmanager
+    def download_progress(self, video_id: str) -> Generator[ProgressCallback | None]:
+        if not self._enabled:
+            yield None
+            return
+
+        self.print_song_step(f"Fetching YouTube media ({video_id})")
+        if self._batch:
+            self._batch.downloading = True
+        started = monotonic()
+        lock = Lock()
+        states: dict[str, Track] = {}
+
+        def update(
+            kind: str,
+            stage: str,
+            percent: float | None,
+            speed: float | None,
+            eta: float | None,
+        ) -> None:
+            with lock:
+                previous = states.get(kind)
+                states[kind] = Track(stage, percent, speed, eta)
+                if self._batch:
+                    self._batch.update(kind, states[kind])
+            if not self._console.is_interactive and (
+                previous is None or previous.stage != stage
+            ):
+                self._print(f"  │  {kind.title()}  {stage.capitalize()}")
+
+        def render() -> Text:
+            width = self._console.width
+            with lock:
+                snapshot = states.copy()
+                overall = (
+                    _batch_line(self._batch, width, snapshot) if self._batch else None
+                )
+            display = Text()
+            for kind in ("audio", "video"):
+                if kind in snapshot:
+                    display.append(_transfer_line(kind, *snapshot[kind], width))
+                    display.append("\n")
+            prefix = "" if width < _COMPACT_WIDTH else "  │  "
+            display.append(f"{prefix}Elapsed  {_duration(monotonic() - started)}")
+            if overall:
+                display.append("\n\n")
+                display.append(overall)
+            return display
+
+        if self._console.is_interactive:
+            with self._show(render):
+                yield update
+                if self._batch:
+                    self._batch.saving = True
+            self.print_song_step(f"Media ready in {_duration(monotonic() - started)}")
+        else:
+            yield update
 
     def print_song_success(self, message: str = "Completed") -> None:
+        self._finish_song(success=True)
         self._print(f"  └─ [green]✓ {escape(message)}[/green]\n")
 
+    def _finish_song(self, *, success: bool) -> None:
+        if self._batch:
+            self._batch.finish_song(monotonic(), success=success)
+            if self._live:
+                self._live.refresh()
+
     def print_song_error(self, message: str) -> None:
+        self._finish_song(success=False)
         self._print(f"  └─ [red]✗ {escape(message)}[/red]\n")
 
-    def print_summary(self, processed: int, failed: int) -> None:
+    def print_summary(
+        self,
+        processed: int,
+        failed: int = 0,
+        *,
+        failures: list[tuple[str, str]] | None = None,
+        skipped: list[str] | None = None,
+    ) -> None:
+        if failures is not None:
+            failed = len(failures)
         self._print("[bold]Summary:[/bold]")
         self._print(f"  [green]✓ Successful: {processed}[/green]")
-        if failed > 0:
-            self._print(f"  [red]✗ Failed: {failed}[/red]")
+        style = "red" if failed else "default"
+        mark = "✗ " if failed else ""
+        self._print(Text(f"  {mark}Failed: {failed}", style=style))
+        if self._batch:
+            batch = self._batch
+            self._print(
+                f"  Downloaded: {batch.samples}  ·  Cached: {processed - batch.samples}"
+            )
+            self._print(f"  Total time: {_duration(monotonic() - batch.started)}")
+            if batch.samples:
+                average = _duration(batch.sample_seconds / batch.samples)
+                self._print(f"  Average per downloaded song: {average}")
+        if failures:
+            self._print("\n[bold red]Failed songs[/bold red]")
+            for name, reason in failures:
+                line = Text("  ✗ ", style="red")
+                line.append(safe_text(name), style="bold default")
+                line.append(f" — {safe_text(reason)}", style="default")
+                self._print(line)
+        if skipped:
+            self._print(
+                f"\n[bold yellow]Skipped ({len(skipped)})[/bold yellow]"
+                " · Missing or invalid YouTube ID"
+            )
+            for name in skipped:
+                self._print(Text(f"  • {safe_text(name)}"))
         self._print()
 
     def print_interrupt(self) -> None:
@@ -62,16 +327,29 @@ class Console:
 
     @contextmanager
     def print_song_step_spinner(self, message: str) -> Generator[None]:
-        if self._enabled:
-            with Live(
-                Spinner("dots", text=f"├─ [dim]{escape(message)}[/dim]"),
-                console=self._console,
-                transient=True,
-            ):
+        if self._enabled and self._console.is_interactive:
+            spinner = Spinner("dots", text=Text(safe_text(message)))
+            if self._batch:
+                self._batch.saving = True
+
+            def render() -> Group:
+                if self._batch:
+                    return Group(
+                        spinner, Text(), _batch_line(self._batch, self._console.width)
+                    )
+                return Group(spinner)
+
+            with self._show(render):
                 yield
         else:
+            self.print_song_step(message)
             yield
 
     def print_search_cover(self, name: str, url: str) -> None:
-        self._print(f"  ├─ [dim]Search for cover for {escape(name)}[/dim]")
-        self._print(f"  │   └─ [link={url}]{url}[/link]")
+        url = safe_text(url)
+        if self._console.is_interactive:
+            link = Text("Search for cover art ↗", style=f"underline cyan link {url}")
+            self._print(Text("  ├─ ") + link)
+        else:
+            self.print_song_step(f"Search for cover art for {name}")
+            self._print(Text(f"  │   └─ {url}"))

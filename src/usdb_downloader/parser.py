@@ -40,15 +40,21 @@ class Parser:
         yield from self._scan(self._parse_file, on_error)
 
     def iter_sources(
-        self, *, on_error: Callable[[Path], None] | None = None
+        self,
+        *,
+        on_error: Callable[[Path], None] | None = None,
+        on_read_error: Callable[[Path, OSError | UnicodeError], None] | None = None,
+        on_skip: Callable[[Path], None] | None = None,
     ) -> Generator[Path]:
         """Count valid songs without keeping headers or lyrics in memory."""
 
         def scan_video(path: Path) -> Path | None:
             song = self._parse_file(path, video_only=True)
+            if song is None and on_skip is not None:
+                on_skip(path)
             return path if song else None
 
-        yield from self._scan(scan_video, on_error)
+        yield from self._scan(scan_video, on_error, on_read_error)
 
     def read_song(self, path: Path) -> File:
         # Re-read the ID together with the lyrics in case the input changed.
@@ -61,7 +67,10 @@ class Parser:
         return song
 
     def _scan[T](
-        self, read: Callable[[Path], T | None], on_error: Callable[[Path], None] | None
+        self,
+        read: Callable[[Path], T | None],
+        on_error: Callable[[Path], None] | None,
+        on_read_error: Callable[[Path, OSError | UnicodeError], None] | None = None,
     ) -> Generator[T]:
         if not self._input_dir.exists():
             logger.warning("Input directory %s is missing", self._input_dir)
@@ -77,6 +86,8 @@ class Parser:
                 logger.warning("Failed to read file %s: %s", path, error)
                 if on_error is not None:
                     on_error(path)
+                if on_read_error is not None:
+                    on_read_error(path, error)
                 continue
             if song is not None:
                 yield song

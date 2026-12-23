@@ -18,13 +18,17 @@ def mock_songs(app: App, files: list[File]) -> None:
     app._parser.read_song = MagicMock(side_effect=sources.__getitem__)
 
 
-async def write_audio(*, video_id: str, output_path: Path, info: object = None) -> Path:
+async def write_audio(
+    *, video_id: str, output_path: Path, info: object = None, on_progress: object = None
+) -> Path:
     audio = output_path.parent / f"{output_path.name}.mp3"
     audio.write_bytes(b"audio")
     return audio
 
 
-async def write_video(*, video_id: str, output_path: Path, info: object = None) -> None:
+async def write_video(
+    *, video_id: str, output_path: Path, info: object = None, on_progress: object = None
+) -> None:
     (output_path.parent / f"{output_path.name}.mp4").write_bytes(b"video")
 
 
@@ -48,6 +52,11 @@ def mock_console() -> MagicMock:
 
     console.print_song_step_spinner.side_effect = spinner_ctx
 
+    @contextmanager
+    def progress_ctx(video_id: str):
+        yield console.progress_callback
+
+    console.download_progress.side_effect = progress_ctx
     return console
 
 
@@ -91,9 +100,13 @@ async def test_song_missing_after_scan_fails_before_extraction(
     assert isinstance(app._youtube_downloader.extract_pair, AsyncMock)
     app._youtube_downloader.extract_pair.assert_not_awaited()
     mock_console.print_song_error.assert_called_once_with(
-        "Failed to read input file Missing.txt"
+        "Missing.txt — Input file no longer exists"
     )
-    mock_console.print_summary.assert_called_once_with(processed=0, failed=1)
+    mock_console.print_summary.assert_called_once_with(
+        processed=0,
+        skipped=[],
+        failures=[("Missing.txt", "Input file no longer exists")],
+    )
 
 
 @pytest.mark.asyncio
@@ -107,6 +120,22 @@ async def test_run_with_no_files(
 
     mock_console.print_song_count.assert_called_once_with(0)
     mock_console.print_summary.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_invalid_ids_are_reported_separately(
+    app: App, input_dir: Path, mock_console: MagicMock
+) -> None:
+    input_dir.mkdir()
+    (input_dir / "Bad.txt").write_text("#VIDEO:v=bad\n")
+    (input_dir / "Missing.txt").write_text("#TITLE:Missing\n")
+    await app.run()
+    mock_console.print_song_count.assert_called_once_with(0)
+    mock_console.print_song_error.assert_not_called()
+    assert sorted(mock_console.print_summary.call_args.kwargs["skipped"]) == [
+        "Bad.txt",
+        "Missing.txt",
+    ]
 
 
 @pytest.mark.asyncio
@@ -128,10 +157,14 @@ async def test_run_reports_unreadable_file_and_processes_valid_song(
 
     mock_console.print_song_count.assert_called_once_with(1)
     mock_console.print_song_error.assert_called_once_with(
-        "Failed to read input file [bold]Unreadable.txt"
+        "[bold]Unreadable.txt — Invalid UTF-8 text"
     )
     mock_console.print_song_success.assert_called_once()
-    mock_console.print_summary.assert_called_once_with(processed=1, failed=1)
+    mock_console.print_summary.assert_called_once_with(
+        processed=1,
+        skipped=[],
+        failures=[("[bold]Unreadable.txt", "Invalid UTF-8 text")],
+    )
 
 
 @pytest.mark.asyncio
@@ -147,9 +180,11 @@ async def test_run_summarizes_unreadable_file_when_all_inputs_fail(
 
     mock_console.print_song_count.assert_called_once_with(0)
     mock_console.print_song_error.assert_called_once_with(
-        "Failed to read input file Unreadable.txt"
+        "Unreadable.txt — Invalid UTF-8 text"
     )
-    mock_console.print_summary.assert_called_once_with(processed=0, failed=1)
+    mock_console.print_summary.assert_called_once_with(
+        processed=0, skipped=[], failures=[("Unreadable.txt", "Invalid UTF-8 text")]
+    )
 
 
 @pytest.mark.asyncio
@@ -162,6 +197,8 @@ async def test_run_with_single_file_success(
     mock_songs(app, [sample_file])
     app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
     app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
+    download_pair = AsyncMock(wraps=app._youtube_downloader.download_pair)
+    app._youtube_downloader.download_pair = download_pair
 
     await app.run()
 
@@ -188,19 +225,21 @@ async def test_run_with_single_file_success(
         video_id="dQw4w9WgXcQ",
         output_path=audio_path,
         info={},
+        on_progress=mock_console.progress_callback,
     )
     app._youtube_downloader.download_video.assert_called_once_with(
         video_id="dQw4w9WgXcQ",
         output_path=audio_path,
         info={},
+        on_progress=mock_console.progress_callback,
     )
 
-    mock_console.print_song_step_spinner.assert_called_once_with(
-        "Downloading audio and video (ID: dQw4w9WgXcQ)"
+    mock_console.download_progress.assert_called_once_with("dQw4w9WgXcQ")
+    assert download_pair.await_args is not None
+    assert (
+        download_pair.await_args.kwargs["on_progress"] is mock_console.progress_callback
     )
-    mock_console.print_song_step.assert_any_call(
-        "Downloading audio and video (ID: dQw4w9WgXcQ)"
-    )
+    mock_console.print_song_step_spinner.assert_called_once_with("Saving song files")
 
     mock_console.print_song_success.assert_called_once()
     mock_console.print_search_cover.assert_called_once_with(
@@ -209,7 +248,8 @@ async def test_run_with_single_file_success(
     )
     mock_console.print_summary.assert_called_once_with(
         processed=1,
-        failed=0,
+        failures=[],
+        skipped=[],
     )
 
 
@@ -220,7 +260,11 @@ async def test_run_uses_returned_audio_path(
     mock_songs(app, [sample_file])
 
     async def download_audio(
-        *, video_id: str, output_path: Path, info: object = None
+        *,
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
     ) -> Path:
         output_path.with_suffix(".m4a").write_bytes(b"unused")
         return await write_audio(video_id=video_id, output_path=output_path)
@@ -243,7 +287,10 @@ async def test_run_with_youtube_downloader_exception(
 ) -> None:
     mock_songs(app, [sample_file])
     app._youtube_downloader.download_audio = AsyncMock(
-        side_effect=YoutubeDownloaderException("Download failed")
+        side_effect=YoutubeDownloaderException(
+            "https://example.invalid/?token=private",
+            reason="Audio download failed (HTTP 403)",
+        )
     )
     app._youtube_downloader.download_video = AsyncMock()
 
@@ -251,13 +298,14 @@ async def test_run_with_youtube_downloader_exception(
 
     mock_console.print_song_count.assert_called_once_with(1)
     mock_console.print_song_error.assert_called_once_with(
-        "Failed to download audio and video"
+        "Test - My Song.txt — Audio download failed (HTTP 403)"
     )
     mock_console.print_song_success.assert_not_called()
     mock_console.print_search_cover.assert_not_called()
     mock_console.print_summary.assert_called_once_with(
         processed=0,
-        failed=1,
+        skipped=[],
+        failures=[("Test - My Song.txt", "Audio download failed (HTTP 403)")],
     )
 
 
@@ -289,7 +337,10 @@ async def test_run_waits_for_sibling_download_after_failure(
     mock_console.print_song_start.side_effect = track_song_start
 
     async def download_audio(
-        video_id: str, output_path: Path, info: object = None
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
     ) -> Path:
         if video_id == sample_file.video_id:
             if failed_download == "audio":
@@ -300,7 +351,10 @@ async def test_run_waits_for_sibling_download_after_failure(
         return await write_audio(video_id=video_id, output_path=output_path)
 
     async def download_video(
-        video_id: str, output_path: Path, info: object = None
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
     ) -> None:
         if video_id == sample_file.video_id:
             if failed_download == "video":
@@ -330,7 +384,11 @@ async def test_run_waits_for_sibling_download_after_failure(
 
     assert sibling_finished.is_set()
     assert second_song_started.is_set()
-    mock_console.print_summary.assert_called_once_with(processed=1, failed=1)
+    mock_console.print_summary.assert_called_once_with(
+        processed=1,
+        skipped=[],
+        failures=[("Test - My Song.txt", "Media download failed")],
+    )
 
 
 @pytest.mark.asyncio
@@ -344,12 +402,18 @@ async def test_run_propagates_unexpected_error_after_sibling_finishes(
     sibling_finished = asyncio.Event()
 
     async def download_audio(
-        video_id: str, output_path: Path, info: object = None
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
     ) -> Path:
         raise RuntimeError("Unexpected download error")
 
     async def download_video(
-        video_id: str, output_path: Path, info: object = None
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
     ) -> None:
         sibling_started.set()
         await release_sibling.wait()
@@ -386,7 +450,12 @@ async def test_each_song_is_published_before_reading_the_next(
     mock_songs(app, files)
     started: list[str] = []
 
-    async def video(video_id: str, output_path: Path, info: object = None) -> None:
+    async def video(
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
+    ) -> None:
         idx = len(started)
         started.append(video_id)
         assert isinstance(app._parser.read_song, MagicMock)
@@ -405,7 +474,9 @@ async def test_each_song_is_published_before_reading_the_next(
     assert started == [file.video_id for file in files]
     for file in files:
         assert (output_dir / file.name / f"{file.name}.mp4").is_file()
-    mock_console.print_summary.assert_called_once_with(processed=3, failed=0)
+    mock_console.print_summary.assert_called_once_with(
+        processed=3, failures=[], skipped=[]
+    )
 
 
 @pytest.mark.asyncio
@@ -420,7 +491,12 @@ async def test_cancel_drains_both_streams_before_cleaning_staging(
     paths: list[Path] = []
     finished: list[str] = []
 
-    async def stream(video_id: str, output_path: Path, info: object = None) -> Path:
+    async def stream(
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
+    ) -> Path:
         assert video_id == files[0].video_id
         paths.append(output_path.parent)
         if len(paths) == 2:
@@ -495,7 +571,11 @@ async def test_run_with_multiple_files_mixed_results(
     mock_songs(app, [file1, file2, file3])
 
     async def download_audio(
-        *, video_id: str, output_path: Path, info: object = None
+        *,
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
     ) -> Path:
         if video_id == file2.video_id:
             raise YoutubeDownloaderException("Download failed")
@@ -529,7 +609,8 @@ async def test_run_with_multiple_files_mixed_results(
     assert mock_console.print_song_error.call_count == 1
     mock_console.print_summary.assert_called_once_with(
         processed=2,
-        failed=1,
+        skipped=[],
+        failures=[("Test - Your Song.txt", "Media download failed")],
     )
 
 
@@ -539,7 +620,12 @@ async def test_song_processing_does_not_race_aliases(app: App) -> None:
     mock_songs(app, files)
     app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
 
-    async def video(video_id: str, output_path: Path, info: object = None) -> None:
+    async def video(
+        video_id: str,
+        output_path: Path,
+        info: object = None,
+        on_progress: object = None,
+    ) -> None:
         if output_path.name == "Song":
             assert isinstance(app._parser.read_song, MagicMock)
             assert app._parser.read_song.call_count == 1

@@ -9,7 +9,7 @@ from typing import Final
 from rich.logging import RichHandler
 
 from usdb_downloader.app import App
-from usdb_downloader.console import Console
+from usdb_downloader.console import Console, safe_text
 
 logger = logging.getLogger(__name__)
 
@@ -18,13 +18,18 @@ _OUTPUT_DIR: Final[Path] = Path(os.getenv("OUTPUT_DIR", "./songs/output"))
 _app_version: Final[str] = version("usdb-downloader")
 
 
+class _TerminalFormatter(logging.Formatter):
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        return safe_text(super().formatMessage(record))
+
+
 def _setup_logging(verbose: bool) -> None:
     if verbose:
+        handler = RichHandler()
+        handler.setFormatter(_TerminalFormatter(datefmt="[%X]"))
         logging.basicConfig(
             level=logging.INFO,
-            format="%(message)s",
-            datefmt="[%X]",
-            handlers=[RichHandler()],
+            handlers=[handler],
         )
     else:
         logging.disable(logging.CRITICAL)

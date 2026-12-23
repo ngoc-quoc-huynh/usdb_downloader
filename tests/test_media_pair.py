@@ -35,12 +35,22 @@ class SongRun:
 
         self.extension = "mp3"
 
-        async def audio(video_id: str, output_path: Path, info: object = None) -> Path:
+        async def audio(
+            video_id: str,
+            output_path: Path,
+            info: object = None,
+            on_progress: object = None,
+        ) -> Path:
             path = Path(f"{output_path}.{self.extension}")
             path.write_bytes(b"audio-" + video_id.encode())
             return path
 
-        async def video(video_id: str, output_path: Path, info: object = None) -> None:
+        async def video(
+            video_id: str,
+            output_path: Path,
+            info: object = None,
+            on_progress: object = None,
+        ) -> None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
             output_path.with_name(output_path.name + ".mp4").write_bytes(
                 b"video-" + video_id.encode()
@@ -187,7 +197,11 @@ async def test_text_publication_failure_restores_previous_outputs(
 
     assert failed
     assert {p.name: p.read_bytes() for p in song_run.directory.iterdir()} == before
-    song_run.console.print_summary.assert_called_with(processed=0, failed=1)
+    song_run.console.print_summary.assert_called_with(
+        processed=0,
+        skipped=[],
+        failures=[(song_run.song.name, "Could not save song files")],
+    )
 
 
 @pytest.mark.asyncio
@@ -276,7 +290,11 @@ async def test_partial_failure_preserves_previous_song(
         == song_run.audio_path
     )
     assert song_run.console.print_search_cover.call_count == 1
-    song_run.console.print_summary.assert_called_with(processed=0, failed=1)
+    song_run.console.print_summary.assert_called_with(
+        processed=0,
+        skipped=[],
+        failures=[(song_run.song.name, "Media download failed")],
+    )
 
 
 @pytest.mark.asyncio
@@ -288,7 +306,11 @@ async def test_first_failure_publishes_no_song(song_run: SongRun) -> None:
     assert not song_run.video_path.exists()
     assert not song_run.text_path.exists()
     song_run.console.print_search_cover.assert_not_called()
-    song_run.console.print_summary.assert_called_with(processed=0, failed=1)
+    song_run.console.print_summary.assert_called_with(
+        processed=0,
+        skipped=[],
+        failures=[(song_run.song.name, "Media download failed")],
+    )
 
 
 @pytest.mark.asyncio
@@ -314,4 +336,8 @@ async def test_publish_failure_restores_old_pair(
 
     assert failed
     assert {p.name: p.read_bytes() for p in song_run.directory.iterdir()} == before
-    song_run.console.print_summary.assert_called_with(processed=0, failed=1)
+    song_run.console.print_summary.assert_called_with(
+        processed=0,
+        skipped=[],
+        failures=[(song_run.song.name, "Could not save song files")],
+    )

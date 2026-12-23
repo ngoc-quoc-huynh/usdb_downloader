@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import urllib.parse
 from pathlib import Path
@@ -53,47 +54,70 @@ class App:
     async def run(self) -> None:
         logger.info("Starting application")
 
-        failed = 0
+        failures: list[tuple[str, str]] = []
+        skipped: list[str] = []
 
-        def on_file_error(path: Path) -> None:
-            nonlocal failed
-            failed += 1
-            self._console.print_song_error(f"Failed to read input file {path.name}")
+        def fail(path: Path, reason: str) -> None:
+            failures.append((path.name, reason))
+            self._console.print_song_error(f"{path.name} — {reason}")
 
-        files = list(self._parser.iter_sources(on_error=on_file_error))
+        def on_file_error(path: Path, error: BaseException | None) -> None:
+            if isinstance(error, UnicodeError):
+                fail(path, "Invalid UTF-8 text")
+            elif isinstance(error, FileNotFoundError):
+                fail(path, "Input file no longer exists")
+            elif isinstance(error, PermissionError):
+                fail(path, "Permission denied reading input")
+            elif error is None:
+                fail(path, "Missing or invalid YouTube ID")
+            else:
+                fail(path, "Could not read input file")
+
+        files = list(
+            self._parser.iter_sources(
+                on_read_error=on_file_error,
+                on_skip=lambda path: skipped.append(path.name),
+            )
+        )
 
         self._console.print_song_count(len(files))
-        if not files:
-            if failed:
-                self._console.print_summary(processed=0, failed=failed)
+        if not files and not failures and not skipped:
             return
 
         processed = 0
-        # Process one song at a time so only one video encoder can run.
-        for idx, source in enumerate(files, 1):
-            self._console.print_song_start(idx=idx, total=len(files), name=source.stem)
-            try:
-                await self._prepare_song(source)
-            except SongReadError:
-                on_file_error(source)
-            except YoutubeDownloaderException:
-                self._console.print_song_error("Failed to download audio and video")
-                failed += 1
-            except OSError as error:
-                logger.error("Could not save song %s: %s", source.stem, error)
-                self._console.print_song_error(f"Failed to save song {source.stem}")
-                failed += 1
-            else:
-                self._console.print_song_step("Parsed song file")
-                self._search_cover(source.stem)
-                self._console.print_song_success()
-                processed += 1
+        with self._console.batch_progress():
+            # Process one song at a time so only one video encoder can run.
+            for idx, source in enumerate(files, 1):
+                self._console.print_song_start(
+                    idx=idx, total=len(files), name=source.stem
+                )
+                try:
+                    await self._prepare_song(source)
+                except SongReadError as error:
+                    on_file_error(source, error.__cause__)
+                except YoutubeDownloaderException as error:
+                    fail(source, error.reason)
+                except OSError as error:
+                    logger.error("Could not save song %s: %s", source.stem, error)
+                    if isinstance(error, PermissionError):
+                        fail(source, "Permission denied saving song")
+                    elif error.errno == errno.ENOSPC:
+                        fail(source, "Not enough disk space to save song")
+                    else:
+                        fail(source, "Could not save song files")
+                else:
+                    self._search_cover(source.stem)
+                    self._console.print_song_success()
+                    processed += 1
 
-        self._console.print_summary(processed=processed, failed=failed)
+        self._console.print_summary(
+            processed=processed, failures=failures, skipped=skipped
+        )
         logger.info("Finished application")
 
     async def _prepare_song(self, source: Path) -> None:
         file = await asyncio.to_thread(self._parser.read_song, source)
+        self._console.print_song_step("Parsed song file")
         video_id = file.video_id
         base = self._output_dir / source.stem / source.stem
         if base.parent.is_symlink():
@@ -104,23 +128,25 @@ class App:
         with TemporaryDirectory(dir=base.parent) as directory:
             staged = Path(directory) / base.name
             if cached:
-                self._parser.write_file(file, audio=cached, directory=staged.parent)
-                Path(f"{staged}.txt").replace(f"{base}.txt")
                 self._console.print_song_step("Reusing verified audio and video")
+                with self._console.print_song_step_spinner("Saving song files"):
+                    self._parser.write_file(file, audio=cached, directory=staged.parent)
+                    Path(f"{staged}.txt").replace(f"{base}.txt")
                 return
 
-            message = f"Downloading audio and video (ID: {video_id})"
-            with self._console.print_song_step_spinner(message):
+            with self._console.download_progress(video_id) as on_progress:
                 audio = await _finish_before_cleanup(
-                    self._youtube_downloader.download_pair(video_id, staged)
+                    self._youtube_downloader.download_pair(
+                        video_id, staged, on_progress=on_progress
+                    )
                 )
+            with self._console.print_song_step_spinner("Saving song files"):
                 self._parser.write_file(file, audio=audio, directory=staged.parent)
                 await _finish_before_cleanup(
                     asyncio.to_thread(
                         media_pair.publish, staged, audio, base.parent, settings
                     )
                 )
-            self._console.print_song_step(message)
 
     def _search_cover(self, name: str) -> None:
         encoded_query = urllib.parse.quote(f"{name} Spotify Cover")

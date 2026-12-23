@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,8 +12,9 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from yt_dlp import YoutubeDL
 from yt_dlp.networking.exceptions import HTTPError
-from yt_dlp.utils import DownloadError, YoutubeDLError
+from yt_dlp.utils import DownloadError, PostProcessingError, YoutubeDLError
 
+from usdb_downloader.encoding_progress import EncodingProgress
 from usdb_downloader.silent_logger import SilentLogger
 
 if TYPE_CHECKING:
@@ -19,11 +22,34 @@ if TYPE_CHECKING:
 
     from yt_dlp.extractor.common import _InfoDict as MediaInfo
 
+    from usdb_downloader.progress import ProgressCallback
+
 logger = logging.getLogger(__name__)
 
 
 class YoutubeDownloaderException(Exception):
-    """Custom exception for YoutubeDownloader errors."""
+    """Keep raw yt-dlp diagnostics separate from the user-facing reason."""
+
+    def __init__(
+        self, message: str = "", *, reason: str = "Media download failed"
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def _media_reason(error: Exception, kind: str | None = None) -> str:
+    reason = f"{kind.title()} download failed" if kind else "YouTube lookup failed"
+    cause = error.__cause__ or error.__context__
+    for problem in (error, cause):
+        if isinstance(problem, HTTPError):
+            return f"{reason} (HTTP {problem.status})"
+        if isinstance(problem, PostProcessingError) and kind:
+            return f"{kind.title()} conversion failed"
+        if isinstance(problem, PermissionError):
+            return f"{reason} (permission denied)"
+        if isinstance(problem, TimeoutError):
+            return f"{reason} (timed out)"
+    return reason
 
 
 class YoutubeDownloader:
@@ -92,20 +118,49 @@ class YoutubeDownloader:
         ]
         return json.dumps([video_id, options], sort_keys=True).encode()
 
-    async def download_pair(self, video_id: str, output_path: Path) -> Path:
-        audio_info, video_info = await self.extract_pair(video_id)
+    async def download_pair(
+        self,
+        video_id: str,
+        output_path: Path,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> Path:
+        if on_progress is not None:
+            for kind in ("audio", "video"):
+                on_progress(kind, "preparing", None, None, None)
+        try:
+            audio_info, video_info = await self.extract_pair(video_id)
+        except Exception:
+            if on_progress is not None:
+                for kind in ("audio", "video"):
+                    on_progress(kind, "failed", None, None, None)
+            raise
         audio, video = await asyncio.gather(
             self.download_audio(
-                video_id=video_id, output_path=output_path, info=audio_info
+                video_id=video_id,
+                output_path=output_path,
+                info=audio_info,
+                on_progress=on_progress,
             ),
             self.download_video(
-                video_id=video_id, output_path=output_path, info=video_info
+                video_id=video_id,
+                output_path=output_path,
+                info=video_info,
+                on_progress=on_progress,
             ),
             return_exceptions=True,
         )
         # A routine transfer failure must not hide a bug in the other worker.
         if isinstance(audio, BaseException) and isinstance(video, BaseException):
             if isinstance(audio, YoutubeDownloaderException):
+                if (
+                    isinstance(video, YoutubeDownloaderException)
+                    and audio.reason != video.reason
+                ):
+                    raise YoutubeDownloaderException(
+                        "Both media downloads failed",
+                        reason=f"{audio.reason} · {video.reason}",
+                    ) from video
                 raise video
             if not isinstance(video, YoutubeDownloaderException):
                 raise BaseExceptionGroup("Both media workers failed", [audio, video])
@@ -122,7 +177,9 @@ class YoutubeDownloader:
             logger.error(
                 "Media extraction failed for %s (%s)", video_id, type(error).__name__
             )
-            raise YoutubeDownloaderException("Media extraction failed") from error
+            raise YoutubeDownloaderException(
+                "Media extraction failed", reason=_media_reason(error)
+            ) from error
 
     @staticmethod
     def _validated_info(
@@ -158,17 +215,27 @@ class YoutubeDownloader:
                 return info, None
 
     async def download_video(
-        self, video_id: str, output_path: Path, *, info: MediaInfo | None = None
+        self,
+        video_id: str,
+        output_path: Path,
+        *,
+        info: MediaInfo | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> None:
         await self._download_stream(
-            video_id, output_path, self._DEFAULT_VIDEO_OPTS, info
+            video_id, output_path, self._DEFAULT_VIDEO_OPTS, info, on_progress
         )
 
     async def download_audio(
-        self, video_id: str, output_path: Path, *, info: MediaInfo | None = None
+        self,
+        video_id: str,
+        output_path: Path,
+        *,
+        info: MediaInfo | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> Path:
         return await self._download_stream(
-            video_id, output_path, self._DEFAULT_AUDIO_OPTS, info
+            video_id, output_path, self._DEFAULT_AUDIO_OPTS, info, on_progress
         )
 
     async def _download_stream(
@@ -177,16 +244,19 @@ class YoutubeDownloader:
         output_path: Path,
         opts: Mapping[str, Any],
         info: MediaInfo | None,
+        on_progress: ProgressCallback | None,
     ) -> Path:
         kind = "video" if opts["final_ext"] == "mp4" else "audio"
         refreshed = False
         while True:
             try:
                 return await asyncio.to_thread(
-                    self._download, video_id, output_path, opts, info
+                    self._download, video_id, output_path, opts, info, on_progress
                 )
             except (YoutubeDLError, OSError) as error:
                 if refreshed or not self._media_forbidden(error):
+                    if on_progress is not None:
+                        on_progress(kind, "failed", None, None, None)
                     logger.error(
                         "Failed to download %s for %s (%s)",
                         kind,
@@ -194,8 +264,13 @@ class YoutubeDownloader:
                         type(error).__name__,
                     )
                     raise YoutubeDownloaderException(
-                        f"Failed to download {kind}: {error}"
+                        f"Failed to download {kind}: {error}",
+                        reason=_media_reason(error, kind),
                     ) from error
+            except Exception:
+                if on_progress is not None:
+                    on_progress(kind, "failed", None, None, None)
+                raise
 
             # Discard the failed URL and partial files. A fresh yt-dlp session
             # extracts just this stream with the same format and conversion options.
@@ -204,6 +279,8 @@ class YoutubeDownloader:
             )
             refreshed = True
             info = None
+            if on_progress is not None:
+                on_progress(kind, "retrying", None, None, None)
             await asyncio.sleep(1)
 
     @staticmethod
@@ -223,19 +300,83 @@ class YoutubeDownloader:
         output_path: Path,
         base_opts: Mapping[str, Any],
         info: MediaInfo | None,
+        on_progress: ProgressCallback | None,
     ) -> Path:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # Audio and video can both arrive as WebM. Isolate their intermediates
         # and publish only completed conversions on the same filesystem.
-        with TemporaryDirectory(dir=output_path.parent) as directory:
+        with (
+            TemporaryDirectory(dir=output_path.parent) as directory,
+            ExitStack() as stack,
+        ):
             staged = Path(directory) / output_path.name
             template = str(staged).replace("%", "%%") + ".%(ext)s"
             opts = {**base_opts, "outtmpl": template}
+            kind = "video" if base_opts["final_ext"] == "mp4" else "audio"
+            if on_progress is not None:
+                encoding = None
+                if kind == "video":
+                    encoding = EncodingProgress(
+                        staged.parent / "progress.log", on_progress
+                    )
+                    stack.callback(encoding.stop)
+                    opts["postprocessor_args"] = encoding.arguments(
+                        base_opts["postprocessor_args"]
+                    )
+                opts.update(self._progress_hooks(kind, on_progress, encoding))
             with YoutubeDL(cast("Any", opts)) as ydl:
                 validated = self._validated_info(ydl, video_id, info)
                 if not ydl.process_ie_result(validated, download=True):
-                    raise DownloadError("Media conversion failed")
+                    raise PostProcessingError("Media conversion failed")
             ext = base_opts["final_ext"]
             if ext == "m4a" and not Path(f"{staged}.m4a").is_file():
                 ext = "mp3"
-            return Path(f"{staged}.{ext}").replace(f"{output_path}.{ext}")
+            result = Path(f"{staged}.{ext}").replace(f"{output_path}.{ext}")
+            if on_progress is not None:
+                on_progress(kind, "finished", 100.0, None, None)
+            return result
+
+    @staticmethod
+    def _progress_hooks(
+        kind: str, callback: ProgressCallback, encoding: EncodingProgress | None = None
+    ) -> dict[str, Any]:
+        def number(value: object) -> float | None:
+            if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+                return float(value)
+            return None
+
+        def download_hook(data: Mapping[str, Any]) -> None:
+            if data.get("status") == "downloading":
+                downloaded = number(data.get("downloaded_bytes"))
+                total = number(data.get("total_bytes")) or number(
+                    data.get("total_bytes_estimate")
+                )
+                percent = (
+                    min(downloaded / total * 100, 100.0)
+                    if downloaded is not None and total
+                    else None
+                )
+                callback(
+                    kind,
+                    "downloading",
+                    percent,
+                    number(data.get("speed")),
+                    number(data.get("eta")),
+                )
+            elif data.get("status") == "finished":
+                callback(kind, "processing", None, None, None)
+
+        def postprocessor_hook(data: Mapping[str, Any]) -> None:
+            converting = data.get("postprocessor") == "VideoConvertor"
+            if data.get("status") == "started":
+                stage = "encoding" if converting else "processing"
+                callback(kind, stage, None, None, None)
+                if converting and encoding:
+                    encoding.start(data.get("info_dict", {}).get("duration"))
+            elif converting and encoding and data.get("status") == "finished":
+                encoding.stop()
+
+        return {
+            "progress_hooks": [download_hook],
+            "postprocessor_hooks": [postprocessor_hook],
+        }

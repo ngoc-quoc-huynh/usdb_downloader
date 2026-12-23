@@ -7,10 +7,12 @@ import sys
 from array import array
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 from yt_dlp import YoutubeDL
 
+from usdb_downloader.encoding_progress import EncodingProgress
 from usdb_downloader.youtube_downloader import YoutubeDownloader
 
 if TYPE_CHECKING:
@@ -71,7 +73,13 @@ def video_timestamps(path: Path) -> list[float]:
 def postprocess(path: Path, opts: Mapping[str, Any]) -> Path:
     with YoutubeDL(cast("Any", dict(opts))) as downloader:
         info = downloader.post_process(
-            str(path), {"id": "offline", "title": "offline", "ext": path.suffix[1:]}
+            str(path),
+            {
+                "id": "offline",
+                "title": "offline",
+                "ext": path.suffix[1:],
+                "duration": 1,
+            },
         )
     return Path(cast("str", cast("dict[str, Any]", info)["filepath"]))
 
@@ -136,7 +144,25 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
     )
     original_audio = audio.read_bytes()
     original_times = video_timestamps(video)
-    converted_video = postprocess(video, YoutubeDownloader._DEFAULT_VIDEO_OPTS)
+    report = MagicMock()
+    encoding = EncodingProgress(tmp_path / "progress.log", report)
+    opts = YoutubeDownloader._DEFAULT_VIDEO_OPTS
+    try:
+        converted_video = postprocess(
+            video,
+            {
+                **opts,
+                "postprocessor_args": encoding.arguments(opts["postprocessor_args"]),
+                **YoutubeDownloader._progress_hooks("video", report, encoding),
+            },
+        )
+    finally:
+        encoding.stop()
+    report.assert_any_call("video", "encoding", None, None, None)
+    assert any(
+        event.args[1] == "encoding" and event.args[2] is not None
+        for event in report.call_args_list
+    )
     converted_audio = postprocess(audio, YoutubeDownloader._DEFAULT_AUDIO_OPTS)
     converted_fallback = postprocess(fallback, YoutubeDownloader._DEFAULT_AUDIO_OPTS)
 
