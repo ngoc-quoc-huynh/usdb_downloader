@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import os
+from io import BytesIO
 from itertools import pairwise
 from pathlib import Path
 from threading import Event
@@ -10,7 +13,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube import YoutubeIE
-from yt_dlp.networking.exceptions import HTTPError
+from yt_dlp.networking import Response
+from yt_dlp.networking.exceptions import HTTPError, RequestError, TransportError
+from yt_dlp.postprocessor.ffmpeg import (
+    FFmpegPostProcessor,
+    FFmpegPostProcessorError,
+)
 from yt_dlp.utils import DownloadError, ExtractorError
 
 from usdb_downloader.encoding_progress import EncodingProgress
@@ -21,6 +29,29 @@ from usdb_downloader.youtube_downloader import (
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+_LOGIN_HINT = (
+    "Use --cookies-from-browser or --cookies for the authentication. "
+    "See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ  for how to manually pass cookies"
+)
+_COPYRIGHT_CLAIM = (
+    "Video unavailable. This video contains content from Universal Music Group and "
+    "Sony Music Publishing, one or more of whom have blocked it in your country on "
+    "copyright grounds"
+)
+_AUDIO_STREAM = {
+    "url": "https://example.invalid/audio.m4a",
+    "ext": "m4a",
+    "vcodec": "none",
+    "acodec": "mp4a.40.2",
+}
+_VIDEO_STREAM = {
+    "url": "https://example.invalid/video.webm",
+    "ext": "webm",
+    "height": 1080,
+    "vcodec": "vp9",
+    "acodec": "none",
+}
 
 
 @pytest.fixture
@@ -635,6 +666,256 @@ async def test_media_retries_are_bounded(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "detail"),
+    [
+        ("This video is unavailable", "This video is unavailable"),
+        (_COPYRIGHT_CLAIM, _COPYRIGHT_CLAIM),
+        (f"Please sign in. {_LOGIN_HINT}", "Please sign in"),
+        (
+            "Private video. Sign in if you've been granted access to this video. "
+            + _LOGIN_HINT,
+            "private video",
+        ),
+        (
+            f"Sign in to confirm you\u2019re not a bot. {_LOGIN_HINT}",
+            "YouTube is blocking requests; try again later",
+        ),
+        (
+            "This content isn't available, try again later. The current session has "
+            "been rate-limited by YouTube for up to an hour. It is recommended to "
+            "use `-t sleep` to add a delay between video requests",
+            "too many requests; try again in an hour",
+        ),
+        (
+            f"Sign in to confirm your age. It may be inappropriate. {_LOGIN_HINT}",
+            "age-restricted video",
+        ),
+    ],
+    ids=[
+        "missing",
+        "copyright",
+        "sign-in",
+        "private",
+        "bot-check",
+        "rate-limit",
+        "age-limit",
+    ],
+)
+async def test_lookup_failure_explains_what_youtube_reported(
+    youtube_downloader: YoutubeDownloader,
+    video_id: str,
+    caplog: pytest.LogCaptureFixture,
+    message: str,
+    detail: str,
+) -> None:
+    # Let the installed yt-dlp wrap the error the way it does for real videos.
+    with (
+        patch.object(
+            YoutubeIE,
+            "_real_extract",
+            side_effect=ExtractorError(message, expected=True),
+        ),
+        caplog.at_level("ERROR"),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.extract_pair(video_id)
+    assert failure.value.reason == f"YouTube lookup failed ({detail})"
+    # Verbose mode prints only the log.
+    assert failure.value.reason in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_long_youtube_message_is_shortened(
+    youtube_downloader: YoutubeDownloader, video_id: str
+) -> None:
+    message = "Blocked [red]here[/red] " + "x " * 500
+    with (
+        patch.object(YoutubeIE, "_real_extract", side_effect=ExtractorError(message)),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.extract_pair(video_id)
+    reason = failure.value.reason
+    assert reason.startswith("YouTube lookup failed (Blocked [red]here[/red] x x")
+    assert reason.endswith("x…)")
+    assert len(reason) <= 250
+
+
+@pytest.mark.asyncio
+async def test_youtube_answer_wins_over_the_error_before_it(
+    youtube_downloader: YoutubeDownloader, video_id: str
+) -> None:
+    answer = ExtractorError("This video does not exist", expected=True)
+    answer.__context__ = HTTPError(MagicMock(status=404, reason="Not Found"))
+    with (
+        patch.object(YoutubeIE, "_real_extract", side_effect=answer),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.extract_pair(video_id)
+    assert failure.value.reason == "YouTube lookup failed (This video does not exist)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("problem", "origin", "detail"),
+    [
+        (HTTPError(MagicMock(status=429, reason="Too Many")), None, "HTTP 429"),
+        (TransportError("Read timed out."), TimeoutError(), "timed out"),
+        (TransportError("name resolution"), OSError(), "connection problem"),
+        (
+            TransportError("not permitted"),
+            PermissionError(errno.EPERM, os.strerror(errno.EPERM)),
+            "connection problem",
+        ),
+    ],
+    ids=["http", "timeout", "offline", "firewall"],
+)
+async def test_lookup_failure_explains_network_problems(
+    youtube_downloader: YoutubeDownloader,
+    video_id: str,
+    problem: RequestError,
+    origin: Exception | None,
+    detail: str,
+) -> None:
+    def extract(_url: str) -> None:
+        try:
+            raise problem from origin
+        except RequestError as cause:
+            raise ExtractorError("Unable to download page", cause=cause) from cause
+
+    with (
+        patch.object(YoutubeIE, "_real_extract", side_effect=extract),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.extract_pair(video_id)
+    assert failure.value.reason == f"YouTube lookup failed ({detail})"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply", "detail"),
+    [
+        (Response(BytesIO(), _AUDIO_STREAM["url"], {}), "Did not get any data blocks"),
+        (TransportError("Read timed out."), "timed out"),
+        (TransportError("refused, url: /private?ip=1"), "connection problem"),
+        (HTTPError(MagicMock(status=503, reason="Unavailable")), "HTTP 503"),
+    ],
+    ids=["empty", "timeout", "dropped", "server-error"],
+)
+async def test_broken_transfer_is_explained(
+    youtube_downloader: YoutubeDownloader,
+    video_id: str,
+    output_path: Path,
+    reply: Response | RequestError,
+    detail: str,
+) -> None:
+    info = {"id": video_id, "title": "test", "formats": [_AUDIO_STREAM]}
+    # yt-dlp's own downloader reports these as text, without the original error.
+    with (
+        patch.object(YoutubeIE, "_real_extract", return_value=info),
+        patch.object(YoutubeDL, "urlopen", side_effect=[reply]),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.download_audio(video_id, output_path)
+    assert failure.value.reason == f"Audio download failed ({detail})"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", [errno.ENOSPC, errno.EACCES], ids=["disk-full", "no-permission"]
+)
+async def test_disk_problem_is_explained(
+    youtube_downloader: YoutubeDownloader, video_id: str, output_path: Path, code: int
+) -> None:
+    info = {"id": video_id, "title": "test", "formats": [_AUDIO_STREAM]}
+    with (
+        patch.object(YoutubeIE, "_real_extract", return_value=info),
+        patch.object(YoutubeDL, "dl", side_effect=OSError(code, os.strerror(code))),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.download_audio(video_id, output_path)
+    assert failure.value.reason == f"Audio download failed ({os.strerror(code)})"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "stream"),
+    [("audio", "separate audio track"), ("video", "WebM video up to 1080p")],
+    ids=["audio", "video"],
+)
+async def test_missing_stream_is_named(
+    youtube_downloader: YoutubeDownloader,
+    video_id: str,
+    output_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+    stream: str,
+) -> None:
+    combined = {
+        "url": "https://example.invalid/combined.mp4",
+        "ext": "mp4",
+        "height": 360,
+        "vcodec": "avc1.42001E",
+        "acodec": "mp4a.40.2",
+    }
+    info = {"id": video_id, "title": "test", "formats": [combined]}
+    with (
+        patch.object(YoutubeIE, "_real_extract", return_value=info),
+        caplog.at_level("ERROR"),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await getattr(youtube_downloader, f"download_{kind}")(video_id, output_path)
+    assert failure.value.reason == (
+        f"{kind.title()} download failed (YouTube offered no {stream}; try again later)"
+    )
+    assert failure.value.reason in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_line", "reason"),
+    [
+        (
+            "ffmpeg not found. Please install or provide the path using "
+            "--ffmpeg-location",
+            "Video conversion failed (FFmpeg is not installed)",
+        ),
+        (
+            "Error opening output files: Encoder not found",
+            "Video conversion failed (Error opening output files: Encoder not found)",
+        ),
+        ("Conversion failed!", "Video conversion failed"),
+        ("frame=   12 fps=3.1 q=26.4 size=     256KiB", "Video conversion failed"),
+    ],
+    ids=["not-installed", "explained", "unexplained", "killed"],
+)
+async def test_failed_conversion_shows_ffmpeg_explanation(
+    youtube_downloader: YoutubeDownloader,
+    video_id: str,
+    output_path: Path,
+    last_line: str,
+    reason: str,
+) -> None:
+    def transfer(name: str, *_: object, **__: object) -> tuple[bool, bool]:
+        Path(name).write_bytes(b"video")
+        return True, True
+
+    info = {"id": video_id, "title": "test", "formats": [_VIDEO_STREAM]}
+    with (
+        patch.object(YoutubeIE, "_real_extract", return_value=info),
+        patch.object(YoutubeDL, "dl", side_effect=transfer),
+        patch.object(
+            FFmpegPostProcessor,
+            "real_run_ffmpeg",
+            side_effect=FFmpegPostProcessorError(last_line),
+        ),
+        pytest.raises(YoutubeDownloaderException) as failure,
+    ):
+        await youtube_downloader.download_video(video_id, output_path)
+    assert failure.value.reason == reason
+
+
+@pytest.mark.asyncio
 async def test_extraction_denial_does_not_retry_or_start_transfers(
     youtube_downloader: YoutubeDownloader, video_id: str, output_path: Path
 ) -> None:
@@ -765,10 +1046,12 @@ async def test_fresh_extraction_rejects_mismatched_video_before_transfer(
             side_effect=HTTPError(MagicMock(status=403, reason="Forbidden")),
         ) as transfer,
         patch("usdb_downloader.youtube_downloader.asyncio.sleep") as sleep,
-        pytest.raises(YoutubeDownloaderException, match="matching YouTube video"),
+        pytest.raises(YoutubeDownloaderException) as failure,
     ):
         info: Any = metadata(video_id) if retry else None
         await youtube_downloader.download_video(video_id, output_path, info=info)
+    detail = "YouTube returned a different video"
+    assert failure.value.reason == f"Video download failed ({detail})"
     extract.assert_called_once()
     assert transfer.call_count == sleep.await_count == int(retry)
     assert not list(output_path.parent.iterdir())

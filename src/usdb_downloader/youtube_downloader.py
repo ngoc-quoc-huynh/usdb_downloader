@@ -16,6 +16,7 @@ from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.utils import DownloadError, PostProcessingError, YoutubeDLError
 
 from usdb_downloader.encoding_progress import EncodingProgress
+from usdb_downloader.failure_reason import failure_reason
 from usdb_downloader.silent_logger import SilentLogger
 
 if TYPE_CHECKING:
@@ -39,21 +40,6 @@ class YoutubeDownloaderException(Exception):
     ) -> None:
         super().__init__(message)
         self.reason = reason
-
-
-def _media_reason(error: Exception, kind: str | None = None) -> str:
-    reason = f"{kind.title()} download failed" if kind else "YouTube lookup failed"
-    cause = error.__cause__ or error.__context__
-    for problem in (error, cause):
-        if isinstance(problem, HTTPError):
-            return f"{reason} (HTTP {problem.status})"
-        if isinstance(problem, PostProcessingError) and kind:
-            return f"{kind.title()} conversion failed"
-        if isinstance(problem, PermissionError):
-            return f"{reason} (permission denied)"
-        if isinstance(problem, TimeoutError):
-            return f"{reason} (timed out)"
-    return reason
 
 
 class YoutubeDownloader:
@@ -178,11 +164,15 @@ class YoutubeDownloader:
         try:
             return await asyncio.to_thread(self._extract_pair, video_id)
         except (YoutubeDLError, OSError) as error:
+            reason = failure_reason(error)
             logger.error(
-                "Media extraction failed for %s (%s)", video_id, type(error).__name__
+                "Media extraction failed for %s (%s): %s",
+                video_id,
+                type(error).__name__,
+                reason,
             )
             raise YoutubeDownloaderException(
-                "Media extraction failed", reason=_media_reason(error)
+                "Media extraction failed", reason=reason
             ) from error
 
     @staticmethod
@@ -200,7 +190,7 @@ class YoutubeDownloader:
             or info.get("_type", "video") != "video"
             or info.get("id") != video_id
         ):
-            raise DownloadError("Expected a single matching YouTube video")
+            raise DownloadError("YouTube returned a different video")
         return info
 
     def _extract_pair(self, video_id: str) -> tuple[MediaInfo, MediaInfo | None]:
@@ -261,15 +251,16 @@ class YoutubeDownloader:
                 if refreshed or not self._media_forbidden(error):
                     if on_progress is not None:
                         on_progress(kind, "failed", None, None, None)
+                    reason = failure_reason(error, kind)
                     logger.error(
-                        "Failed to download %s for %s (%s)",
+                        "Failed to download %s for %s (%s): %s",
                         kind,
                         video_id,
                         type(error).__name__,
+                        reason,
                     )
                     raise YoutubeDownloaderException(
-                        f"Failed to download {kind}: {error}",
-                        reason=_media_reason(error, kind),
+                        f"Failed to download {kind}: {error}", reason=reason
                     ) from error
             except Exception:
                 if on_progress is not None:
