@@ -33,6 +33,7 @@ def test_song_names_and_paths_are_literal() -> None:
     console.print_failure(name)
 
     assert output.getvalue().count(name) == 5
+    assert "\n  │  └─ https://example.invalid\n" in output.getvalue()
 
 
 def test_transfer_metrics_fit_terminal_and_omit_unknown_values() -> None:
@@ -96,6 +97,30 @@ def test_live_progress_keeps_both_tracks_and_clears_transfer_estimates() -> None
     assert "Media ready in" in result
 
 
+def test_live_tracks_form_a_tree_in_line_with_the_overall_bar() -> None:
+    console = Console(enabled=True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=80)
+    with (
+        patch("usdb_downloader.console.Live") as live,
+        patch("usdb_downloader.console.monotonic", return_value=0) as clock,
+    ):
+        console.print_song_count(2)
+        console.print_song_start(1, 2, "Song")
+        with console.download_progress("example") as update:
+            assert update is not None
+            clock.return_value = 183
+            update("audio", "finished", None, None, None)
+            update("video", "encoding", 54.7, 1.93, 141)
+            display = live.call_args.kwargs["get_renderable"]().plain
+    assert display.splitlines() == [
+        "  │  ├─ Audio    ✓ Finished",
+        "  │  ├─ Video    Encoding     54% ██████████▉─────────       1.93x  ETA 02:21",
+        "  │  └─ Elapsed  03:03",
+        "",
+        "  └─ Overall                31.6% ██████▎───────────── 0/2 done  ETA ~07:45",
+    ]
+
+
 def test_disabled_progress_skips_hooks() -> None:
     with Console(enabled=False).download_progress("example") as update:
         assert update is None
@@ -136,7 +161,7 @@ def test_terminal_controls_are_escaped_in_song_output() -> None:
 
 
 def test_long_eta_fits_narrow_terminal() -> None:
-    for width in (32, 40, 56, 76, 80):
+    for width in (32, 40, 56, 79, 80):
         line = _transfer_line("video", "encoding", 50, 0.72, 3700, width)
         assert len(line.plain) <= width
         assert "1:01:40" in line.plain

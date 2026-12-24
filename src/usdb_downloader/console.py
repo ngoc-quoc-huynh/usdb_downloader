@@ -21,7 +21,7 @@ if TYPE_CHECKING:
     from usdb_downloader.progress import ProgressCallback
 
 _COMPACT_WIDTH = 56
-_ALIGNED_WIDTH = 76
+_ALIGNED_WIDTH = 79  # Track bars have their full width from here on.
 _BAR_WIDTH = 22
 
 
@@ -69,7 +69,8 @@ def _batch_line(
     compact = 0 < width < _COMPACT_WIDTH
     prefix = "Overall " if compact else "  └─ Overall  "
     if width >= _ALIGNED_WIDTH:
-        label = label.rjust(29 - len(prefix))
+        # Line up with the percentages in `_transfer_line`.
+        label = label.rjust(32 - len(prefix))
     line = Text(f"{prefix}{label}%", style="bold white")
     detail = Text() if compact else Text(f"{batch.done}/{batch.total} done  ")
     eta = batch.eta(now, tracks)
@@ -98,7 +99,7 @@ def _transfer_line(
     width: int,
 ) -> Text:
     compact = width < _COMPACT_WIDTH
-    prefix = f"{kind.title()} " if compact else f"  │  {kind.title():7}  "
+    prefix = f"{kind.title()} " if compact else f"  │  ├─ {kind.title():7}  "
     line = Text(prefix)
     if stage not in ("downloading", "encoding"):
         style = {"finished": "green", "failed": "red"}.get(stage, "cyan")
@@ -249,7 +250,7 @@ class Console:
                 if kind in snapshot:
                     display.append(_transfer_line(kind, *snapshot[kind], width))
                     display.append("\n")
-            prefix = "" if width < _COMPACT_WIDTH else "  │  "
+            prefix = "" if width < _COMPACT_WIDTH else "  │  └─ "
             display.append(f"{prefix}Elapsed  {_duration(monotonic() - started)}")
             if overall:
                 display.append("\n\n")
@@ -349,4 +350,4 @@ class Console:
             self._print(Text("  ├─ ") + link)
         else:
             self.print_song_step(f"Search for cover art for {name}")
-            self._print(Text(f"  │   └─ {url}"))
+            self._print(Text(f"  │  └─ {url}"))
