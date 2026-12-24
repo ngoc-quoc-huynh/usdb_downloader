@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import pairwise
 from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING, Any
@@ -120,6 +121,32 @@ async def test_download_video_correctly(
     yt_dlp_instance.process_ie_result.assert_called_once_with(
         {"id": video_id}, download=True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_progress", [None, MagicMock()], ids=["silent", "progress"])
+async def test_video_encoder_gets_cpu_count_outside_saved_media_key(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+    on_progress: MagicMock | None,
+) -> None:
+    instance = mock_yt_dlp.return_value
+    instance.__enter__.return_value = instance
+
+    with patch("os.process_cpu_count", return_value=6):
+        await youtube_downloader.download_video(
+            video_id, output_path, on_progress=on_progress
+        )
+
+    opts = mock_yt_dlp.call_args.args[0]
+    flags = opts["postprocessor_args"]["videoconvertor+ffmpeg_o"]
+    assert ("-x265-params", "pools=6") in pairwise(flags)
+    assert ("-crf", "28") in pairwise(flags)
+    assert ("-progress" in flags) == (on_progress is not None)
+    # A machine-specific value in the key would re-encode every saved song.
+    assert b"pools" not in youtube_downloader.media_settings(video_id)
 
 
 @pytest.mark.asyncio

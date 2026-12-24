@@ -152,7 +152,7 @@ def test_offline_media_conversion_preserves_sync(tmp_path: Path) -> None:
             video,
             {
                 **opts,
-                "postprocessor_args": encoding.arguments(opts["postprocessor_args"]),
+                "postprocessor_args": YoutubeDownloader._encoder_args(encoding),
                 **YoutubeDownloader._progress_hooks("video", report, encoding),
             },
         )

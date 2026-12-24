@@ -5,7 +5,6 @@ from threading import Event, Thread
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
     from usdb_downloader.progress import ProgressCallback
@@ -28,9 +27,8 @@ class EncodingProgress:
         self._stop = Event()
         self._thread: Thread | None = None
 
-    def arguments(self, args: Mapping[str, list[str]]) -> dict[str, list[str]]:
-        key = "videoconvertor+ffmpeg_o"
-        return {**args, key: [*args[key], "-progress", f"file:{self.path.absolute()}"]}
+    def arguments(self) -> list[str]:
+        return ["-progress", f"file:{self.path.absolute()}"]
 
     def start(self, duration: object) -> None:
         seconds = _positive(duration)

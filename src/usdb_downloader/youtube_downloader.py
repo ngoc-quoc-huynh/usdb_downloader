@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
@@ -25,6 +26,9 @@ if TYPE_CHECKING:
     from usdb_downloader.progress import ProgressCallback
 
 logger = logging.getLogger(__name__)
+
+# yt-dlp's name for the options of the HEVC conversion.
+_ENCODER_ARGS: Final = "videoconvertor+ffmpeg_o"
 
 
 class YoutubeDownloaderException(Exception):
@@ -70,7 +74,7 @@ class YoutubeDownloader:
         ],
         "postprocessor_args": {
             # Keep source presentation times without forcing a frame rate.
-            "videoconvertor+ffmpeg_o": [
+            _ENCODER_ARGS: [
                 "-an",
                 "-c:v",
                 "libx265",
@@ -313,17 +317,16 @@ class YoutubeDownloader:
             template = str(staged).replace("%", "%%") + ".%(ext)s"
             opts = {**base_opts, "outtmpl": template}
             kind = "video" if base_opts["final_ext"] == "mp4" else "audio"
+            encoding = None
             if on_progress is not None:
-                encoding = None
                 if kind == "video":
                     encoding = EncodingProgress(
                         staged.parent / "progress.log", on_progress
                     )
                     stack.callback(encoding.stop)
-                    opts["postprocessor_args"] = encoding.arguments(
-                        base_opts["postprocessor_args"]
-                    )
                 opts.update(self._progress_hooks(kind, on_progress, encoding))
+            if kind == "video":
+                opts["postprocessor_args"] = self._encoder_args(encoding)
             with YoutubeDL(cast("Any", opts)) as ydl:
                 validated = self._validated_info(ydl, video_id, info)
                 if not ydl.process_ie_result(validated, download=True):
@@ -335,6 +338,17 @@ class YoutubeDownloader:
             if on_progress is not None:
                 on_progress(kind, "finished", 100.0, None, None)
             return result
+
+    @classmethod
+    def _encoder_args(cls, encoding: EncodingProgress | None) -> dict[str, list[str]]:
+        """Add options that must not decide whether saved media is still valid."""
+        args = cls._DEFAULT_VIDEO_OPTS["postprocessor_args"]
+        # Docker blocks the CPU lookup in x265, which then encodes without its
+        # thread pool.
+        extra = ["-x265-params", f"pools={os.process_cpu_count() or 1}"]
+        if encoding is not None:
+            extra += encoding.arguments()
+        return {**args, _ENCODER_ARGS: [*args[_ENCODER_ARGS], *extra]}
 
     @staticmethod
     def _progress_hooks(
