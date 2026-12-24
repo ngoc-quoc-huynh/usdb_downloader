@@ -10,7 +10,7 @@ build-backend = "hatchling.build"
 # ============================================================================
 [project]
 name = "usdb-downloader"
-version = "2.1.0"
+version = "2.2.0"
 description = "A command-line tool for downloading and managing UltraStar Deluxe song files from USDB (UltraStar Deluxe Database)."
 readme = "README.md"
 license = { file = "LICENSE" }
