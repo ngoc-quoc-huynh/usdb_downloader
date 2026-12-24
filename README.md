@@ -73,5 +73,3 @@ uv run usdb-downloader
 ```
 
 Set `INPUT_DIR` and `OUTPUT_DIR` to use different folders for local runs.
-
-[Contributing](CONTRIBUTING.md) · [License](LICENSE)
