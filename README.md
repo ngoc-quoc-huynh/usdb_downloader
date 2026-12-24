@@ -62,6 +62,9 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/),
 Python 3.15 or newer, and [FFmpeg](https://ffmpeg.org/) with libx265 and
 MP3 encoding support. Use the same input and output folders as above.
 
+The bundled JavaScript runtime, [Deno](https://deno.com/), is not available
+for Windows on ARM or Alpine Linux. Use Docker on those systems.
+
 ```sh
 uv run usdb-downloader
 ```

@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.28
+# syntax=docker/dockerfile:1.29
 
 FROM ghcr.io/astral-sh/uv:python3.15-trixie-slim AS builder
 
