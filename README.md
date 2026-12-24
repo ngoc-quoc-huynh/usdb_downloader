@@ -1,6 +1,9 @@
 # USDB Downloader
 
 [![Build](https://github.com/ngoc-quoc-huynh/usdb_downloader/actions/workflows/usdb_downloader.yml/badge.svg?branch=main)](https://github.com/ngoc-quoc-huynh/usdb_downloader/actions/workflows/usdb_downloader.yml)
+[![Version](https://img.shields.io/github/v/tag/ngoc-quoc-huynh/usdb_downloader?sort=semver&label=version)](CHANGELOG.md)
+[![Python](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fngoc-quoc-huynh%2Fusdb_downloader%2Fmain%2Fpyproject.toml)](pyproject.toml)
+[![License](https://img.shields.io/github/license/ngoc-quoc-huynh/usdb_downloader)](LICENSE)
 
 Turn [USDB](https://usdb.animux.de/) song files into karaoke folders for
 UltraStar Deluxe. The downloader fetches audio and video from YouTube and
