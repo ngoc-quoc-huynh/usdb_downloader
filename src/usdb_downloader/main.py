@@ -8,6 +8,7 @@ from typing import Final
 
 from rich.logging import RichHandler
 
+from usdb_downloader import library
 from usdb_downloader.app import App
 from usdb_downloader.console import Console, safe_text
 
@@ -37,6 +38,17 @@ def _setup_logging(verbose: bool) -> None:
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="USDB Downloader CLI")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--check",
+        action="store_true",
+        help="Check local songs under OUTPUT_DIR without changing files or downloading",
+    )
+    modes.add_argument(
+        "--normalize-only",
+        action="store_true",
+        help="Add missing ReplayGain tags to existing songs under OUTPUT_DIR offline",
+    )
     parser.add_argument(
         "-v",
         "--verbose",
@@ -56,9 +68,14 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     _setup_logging(args.verbose)
-    console = Console(not args.verbose)
+    local = args.check or args.normalize_only
+    console = Console(local or not args.verbose)
 
     try:
+        if local:
+            raise SystemExit(
+                library.run(_OUTPUT_DIR, console, normalize=args.normalize_only)
+            )
         console.print_header(
             input_dir=_INPUT_DIR,
             output_dir=_OUTPUT_DIR,
@@ -74,6 +91,8 @@ def main() -> None:
     except KeyboardInterrupt:
         console.print_interrupt()
         logger.info("Interrupted by user")
+        if local:
+            raise SystemExit(130) from None
     except Exception as e:
         console.print_failure(f"Application failed: {e}")
         logger.exception("Application failed")

@@ -310,6 +310,32 @@ async def test_failed_tag_update_keeps_verified_pair(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_commit", [False, True])
+async def test_interrupt_during_offline_rename_keeps_cache_consistent(
+    song_run: SongRun, monkeypatch: MonkeyPatch, after_commit: bool
+) -> None:
+    await song_run.run()
+    audio = song_run.audio_path
+    old = media_pair.offline_record(audio)
+    assert old is not None
+    staged = song_run.input / audio.name
+    staged.write_bytes(b"tagged")
+    replace = Path.replace
+
+    def interrupt(source: Path, target: Path) -> Path:
+        result = replace(source, target)
+        if source == (staged if after_commit else audio.parent / ".usdb-media.sha256"):
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        media_pair.publish_update(old, staged)
+    assert media_pair.offline_record(audio) is not None
+    assert (audio.read_bytes() == b"tagged") == after_commit
+
+
+@pytest.mark.asyncio
 async def test_changed_video_id_downloads_new_pair(song_run: SongRun) -> None:
     await song_run.run()
     song_run.write_song(video_id="eQw4w9WgXcQ")

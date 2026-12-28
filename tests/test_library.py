@@ -1,0 +1,175 @@
+import shutil
+import subprocess
+import sys
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+
+from usdb_downloader import library, main, media_pair, replaygain
+from usdb_downloader.console import Console
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _tone(path: Path) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=1",
+            str(path),
+        ],
+        check=True,
+        timeout=15,
+    )
+
+
+def test_check_reads_local_headers_without_writes_or_downloads(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    song = tmp_path / "Artist" / "Track"
+    song.mkdir(parents=True)
+    _tone(song / "new.m4a")
+    _tone(song / "old.mp3")
+    replaygain.stage(song / "old.mp3", song)
+    (song / "old.txt").write_text("#MP3:old.mp3\n#AUDIO:ignored.wav\n")
+    (song / "new.txt").write_text(
+        "\ufeff#VERSION:1.0.0\n#MP3:ignored.mp3\n#AUDIO:new.m4a\n#COVER:missing.jpg\n"
+    )
+    (song / "notes.txt").write_text("Notes")
+    before = {p: p.stat().st_mtime_ns for p in song.iterdir()}
+    with (
+        patch.object(main, "_OUTPUT_DIR", tmp_path),
+        patch.object(main, "_setup_logging"),
+        patch.object(sys, "argv", ["usdb-downloader", "--check"]),
+        patch.object(main, "App", side_effect=AssertionError("Downloader started")),
+        pytest.raises(SystemExit) as result,
+    ):
+        main.main()
+    output = capsys.readouterr().out
+    assert result.value.code == 0, output
+    assert "Passed: 1  ·  Warnings: 1  ·  Failed: 0" in output
+    assert "ReplayGain" in output and "cover" in output
+    assert before == {p: p.stat().st_mtime_ns for p in song.iterdir()}
+
+
+def test_check_reports_unsafe_and_unreadable_files_and_continues(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "bad.txt").write_bytes(b"#TITLE:\xff")
+    (tmp_path / "escape.txt").write_text("#MP3:../outside.mp3")
+    (tmp_path / "link.txt").write_text("#MP3:linked.mp3")
+    (tmp_path / "linked.mp3").symlink_to(tmp_path / "bad.txt")
+    (tmp_path / "missing.txt").write_text("#MP3:absent.mp3")
+    with patch.object(library, "_probe", side_effect=AssertionError("Unsafe probe")):
+        assert library.run(tmp_path, Console(True)) == 1
+    output = capsys.readouterr().out
+    assert "Failed: 4" in output
+    assert "UTF-8" in output and "Unsafe" in output
+
+
+def test_empty_and_broken_libraries_fail(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert library.run(tmp_path, Console(True)) == 1
+    assert "No UltraStar songs found" in capsys.readouterr().out
+    (tmp_path / "song.txt").write_text("#MP3:broken.mp3")
+    (tmp_path / "broken.mp3").write_bytes(b"not audio")
+    with patch.object(library, "_probe", return_value=False):
+        assert library.run(tmp_path, Console(True)) == 1
+    assert "Unreadable or unsupported audio" in capsys.readouterr().out
+
+
+def test_optional_media_problems_warn_without_failing_the_song(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "song.txt").write_text("#MP3:a.mp3\n#VIDEO:v.mp4")
+    (tmp_path / "a.mp3").write_bytes(b"audio")
+    (tmp_path / "v.mp4").write_bytes(b"video")
+    with (
+        patch.object(
+            library,
+            "_probe",
+            side_effect=[True, subprocess.TimeoutExpired("ffprobe", 15)],
+        ),
+        patch.object(replaygain, "has_tags", side_effect=replaygain.ReplayGainError),
+    ):
+        assert library.run(tmp_path, Console(True)) == 0
+    result = capsys.readouterr().out
+    assert "Unreadable ReplayGain tags" in result and "video" in result
+    assert "Warnings: 1" in result
+
+
+def test_offline_tagging_reuses_shared_track_and_never_creates_a_cache(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    audio = tmp_path / "shared.mp3"
+    _tone(audio)
+    for name in ("Duet", "Solo"):
+        (tmp_path / f"{name}.txt").write_text("#MP3:shared.mp3\n")
+    with patch.object(replaygain, "_measure", wraps=replaygain._measure) as measure:
+        assert library.run(tmp_path, Console(True), normalize=True) == 0
+        assert replaygain.has_tags(audio)
+        tagged = audio.read_bytes()
+        assert library.run(tmp_path, Console(True), normalize=True) == 0
+        assert audio.read_bytes() == tagged
+        measure.assert_called_once()
+    assert capsys.readouterr().out.count("Passed: 1") == 2
+    assert not (tmp_path / ".usdb-media.sha256").exists()
+
+
+def test_shared_audio_warning_stays_local_to_the_song_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for folder in (tmp_path / "One", tmp_path / "Two"):
+        folder.mkdir()
+        (folder / "song.mp3").write_bytes(b"audio")
+        (folder / "Duet.txt").write_text("#MP3:song.mp3")
+    (tmp_path / "One" / "Solo.txt").write_text("#MP3:song.mp3")
+    with (
+        patch.object(library, "_probe", return_value=True),
+        patch.object(replaygain, "has_tags", return_value=True),
+    ):
+        assert library.run(tmp_path, Console(True)) == 0
+    result = capsys.readouterr().out
+    assert "Shares audio with Duet.txt" in result
+    assert "Passed: 2  ·  Warnings: 1  ·  Failed: 0" in result
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_offline_cache_requires_verified_media(tmp_path: Path, damaged: bool) -> None:
+    folder = tmp_path / "Album"
+    folder.mkdir()
+    song = tmp_path / "track"
+    _tone(song.with_suffix(".m4a"))
+    song.with_suffix(".txt").write_text("#MP3:track.m4a\n#GAP:123")
+    song.with_suffix(".mp4").write_bytes(b"video")
+    media_pair.publish(song, song.with_suffix(".m4a"), folder, b"settings")
+    if damaged:
+        (folder / "track.mp4").write_bytes(b"other")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    status = library.run(folder, Console(True), normalize=True)
+    after = {p.name: p.read_bytes() for p in folder.iterdir()}
+    if damaged:
+        assert status == 1
+        assert after == before
+    else:
+        assert status == 0
+        assert {k for k in before if before[k] != after[k]} == {
+            "track.m4a",
+            ".usdb-media.sha256",
+        }
+        assert (
+            media_pair.cached_audio(folder / "track", b"settings")
+            == folder / "track.m4a"
+        )

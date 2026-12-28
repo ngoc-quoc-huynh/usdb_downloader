@@ -329,6 +329,21 @@ class Console:
     def print_interrupt(self) -> None:
         self._print("\n[yellow]⚠ Interrupted by user[/yellow]")
 
+    def library_issue(self, name: str, reason: str, *, warning: bool = False) -> None:
+        label = "Warning" if warning else "Failed"
+        if not self._enabled:
+            logger.warning("%s — %s", safe_text(name), safe_text(reason))
+            return
+        self._print(
+            Text(
+                f"{label}  {safe_text(name)} — {safe_text(reason)}",
+                style="yellow" if warning else "red",
+            )
+        )
+
+    def library_summary(self, passed: int, warnings: int, failed: int) -> None:
+        self._print(f"Passed: {passed}  ·  Warnings: {warnings}  ·  Failed: {failed}")
+
     def print_failure(self, message: str) -> None:
         self._print(f"\n[red]✗ {escape(message)}[/red]")
 

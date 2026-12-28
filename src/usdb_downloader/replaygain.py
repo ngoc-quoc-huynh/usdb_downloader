@@ -80,6 +80,22 @@ def _read_tags(audio: Path) -> tuple[Any, str]:
     return tags, "TXXX:"
 
 
+def _track_keys(tags: Any, prefix: str) -> list[str]:
+    return [
+        key
+        for key in tags
+        if key.startswith(prefix) and key[len(prefix) :].lower() in (_GAIN, _PEAK)
+    ]
+
+
+def has_tags(audio: Path) -> bool:
+    try:
+        tags, prefix = _read_tags(audio)
+        return _valid(tags, _track_keys(tags, prefix), prefix)
+    except (MutagenError, ValueError) as error:
+        raise ReplayGainError from error
+
+
 def _valid(tags: Any, keys: list[str], prefix: str) -> bool:
     if len(keys) != 2:
         return False
@@ -142,11 +158,7 @@ def stage(
         raise ReplayGainError
     try:
         tags, prefix = _read_tags(audio)
-        keys = [
-            key
-            for key in tags
-            if key.startswith(prefix) and key[len(prefix) :].lower() in (_GAIN, _PEAK)
-        ]
+        keys = _track_keys(tags, prefix)
         if _valid(tags, keys, prefix):
             return audio, None
         if prefix == _ITUNES:

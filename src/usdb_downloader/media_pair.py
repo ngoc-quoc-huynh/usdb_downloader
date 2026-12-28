@@ -1,5 +1,6 @@
 import hashlib
 import logging
+import re
 import stat
 from pathlib import Path
 from tempfile import mkdtemp
@@ -8,7 +9,7 @@ from typing import NamedTuple
 _RECORD = ".usdb-media.sha256"
 
 
-class _Record(NamedTuple):
+class Record(NamedTuple):
     audio: Path
     settings: str
     audio_hash: str
@@ -23,31 +24,45 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _read_record(base: Path) -> _Record | None:
+def _read_record(base: Path) -> Record | None:
     record = base.parent / _RECORD
     if not record.is_file(follow_symlinks=False):
         return None
     with record.open("rb") as stream:
-        fields = stream.read(256).decode("ascii", errors="replace").split()
-    if len(fields) != 4 or fields[0] not in (".m4a", ".mp3"):
+        data = stream.read(256)
+    fields = data.decode("ascii", errors="replace").split()
+    if (
+        len(data) == 256
+        or len(fields) != 4
+        or fields[0] not in (".m4a", ".mp3")
+        or not all(re.fullmatch("[0-9a-f]{64}", field) for field in fields[1:])
+    ):
         return None
     suffix, key, audio_hash, video_hash = fields
-    return _Record(Path(f"{base}{suffix}"), key, audio_hash, video_hash)
+    return Record(Path(f"{base}{suffix}"), key, audio_hash, video_hash)
 
 
-def cached_audio(base: Path, settings: bytes) -> Path | None:
+def verified_pair(base: Path, settings: bytes | None = None) -> Record | None:
     try:
         record = _read_record(base)
         if (
             record
-            and record.settings == hashlib.sha256(settings).hexdigest()
+            and (
+                settings is None
+                or record.settings == hashlib.sha256(settings).hexdigest()
+            )
             and _digest(record.audio) == record.audio_hash
             and _digest(Path(f"{base}.mp4")) == record.video_hash
         ):
-            return record.audio
+            return record
     except OSError:
         return None
     return None
+
+
+def cached_audio(base: Path, settings: bytes) -> Path | None:
+    record = verified_pair(base, settings)
+    return record.audio if record else None
 
 
 def _write_record(audio: Path, key: str, video_hash: str) -> Path:
@@ -58,18 +73,34 @@ def _write_record(audio: Path, key: str, video_hash: str) -> Path:
     return record
 
 
-def publish_update(staged: Path, audio: Path, destination: Path) -> None:
+def publish_update(old: Record, audio: Path, text: Path | None = None) -> None:
     """Keep the verified video and its hash when tagging an existing pair."""
-    text = Path(f"{staged}.txt")
-    if audio.parent == destination:
-        text.replace(destination / text.name)
-        return
-    old = _read_record(destination / staged.name)
-    if not old or old.audio.name != audio.name:
+    destination = old.audio.parent
+    if _read_record(old.audio.with_suffix("")) != old:
         raise OSError("Media record changed")
+    if audio == old.audio:
+        if text:
+            text.replace(destination / text.name)
+        return
+    if audio.name != old.audio.name or _digest(old.audio) != old.audio_hash:
+        raise OSError("Audio changed while tagging")
     record = _write_record(audio, old.settings, old.video_hash)
     # Commit the audio last so it stays in place even during a failed update.
-    _replace([text, record, audio], destination)
+    sources = [text] if text else []
+    _replace([*sources, record, audio], destination)
+
+
+def offline_record(original: Path) -> Record | None:
+    """Distinguish an imported song from a damaged downloader cache."""
+    cache = original.parent / _RECORD
+    try:
+        cache.lstat()
+    except FileNotFoundError:
+        return None
+    record = verified_pair(original.with_suffix(""))
+    if not record or record.audio != original:
+        raise ValueError("Cache verification failed, audio left unchanged")
+    return record
 
 
 def publish(staged: Path, audio: Path, destination: Path, settings: bytes) -> None:
@@ -93,7 +124,7 @@ def _replace(
 ) -> None:
     # Keep backups outside staging so even a failed rollback leaves them intact.
     backup = Path(mkdtemp(prefix=".previous-", dir=destination))
-    replaced: list[Path] = []
+    replaced: list[tuple[Path, bool]] = []
     try:
         for source in sources:
             target = destination / source.name
@@ -103,25 +134,39 @@ def _replace(
                 # The final replace is atomic. No later operation needs rollback.
                 source.replace(target)
                 break
-            if target.exists():
+            existed = target.exists()
+            replaced.append((target, existed))
+            if existed:
                 target.replace(backup / target.name)
-            replaced.append(target)
             source.replace(target)
         if obsolete:
             obsolete.replace(backup / obsolete.name)
-    except OSError:
-        for target in reversed(replaced):
+    except (OSError, KeyboardInterrupt) as error:
+        # A signal can arrive as the final atomic rename returns. The new
+        # audio and record are already a complete pair in that case.
+        if (
+            isinstance(error, KeyboardInterrupt)
+            and not obsolete
+            and not sources[-1].exists()
+        ):
+            _discard_backup(backup)
+            raise
+        for target, existed in reversed(replaced):
             previous = backup / target.name
             try:
                 if previous.exists():
                     previous.replace(target)
-                else:
+                elif not existed:
                     target.unlink(missing_ok=True)
             except OSError:
                 logging.getLogger(__name__).exception("Rollback failed for %s", target)
         if not any(backup.iterdir()):
             backup.rmdir()
         raise
+    _discard_backup(backup)
+
+
+def _discard_backup(backup: Path) -> None:
     for previous in backup.iterdir():
         previous.unlink()
     backup.rmdir()

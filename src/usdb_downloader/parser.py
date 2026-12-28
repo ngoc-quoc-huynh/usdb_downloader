@@ -32,6 +32,37 @@ class Parser:
             self._output_dir,
         )
 
+    @staticmethod
+    def local_headers(path: Path) -> dict[str, str] | None:
+        """Read a finished USDX song without interpreting #VIDEO as a YouTube ID."""
+        headers: dict[str, str] = {}
+        with path.open("rb") as stream:
+            data = stream.read(65537)
+        for line in data.splitlines():
+            line = line.removeprefix(b"\xef\xbb\xbf").strip()
+            if not line:
+                continue
+            if not line.startswith(b"#"):
+                break
+            key, _, value = line[1:].decode("utf-8").partition(":")
+            headers[key.strip().upper()] = value.strip()
+        else:
+            if len(data) > 65536:
+                raise ValueError("Song header too large")
+        if not headers.keys() & {"AUDIO", "MP3", "TITLE", "ARTIST", "BPM"}:
+            return None
+        return headers
+
+    @staticmethod
+    def local_audio(headers: dict[str, str]) -> str:
+        # USDX 1.0+ song formats give AUDIO priority over the legacy MP3 field.
+        version = headers.get("VERSION", "0")
+        if not re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,3}){0,2}", version):
+            raise ValueError("Invalid song format version")
+        if int(version.split(".")[0]) >= 1 and "AUDIO" in headers:
+            return headers["AUDIO"]
+        return headers.get("MP3", "")
+
     def iter_files(
         self,
         *,
@@ -44,14 +75,22 @@ class Parser:
         *,
         on_error: Callable[[Path, OSError | UnicodeError], None] | None = None,
         on_skip: Callable[[Path], None] | None = None,
+        on_shared_video: Callable[[Path, Path, str], None] | None = None,
     ) -> Generator[Path]:
         """Count valid songs without keeping headers or lyrics in memory."""
+        first_use: dict[str, Path] = {}
 
         def scan_video(path: Path) -> Path | None:
             song = self._parse_file(path, video_only=True)
-            if song is None and on_skip is not None:
-                on_skip(path)
-            return path if song else None
+            if song is None:
+                if on_skip:
+                    on_skip(path)
+                return None
+            if on_shared_video:
+                first = first_use.setdefault(song.video_id, path)
+                if first != path:
+                    on_shared_video(path, first, song.video_id)
+            return path
 
         yield from self._scan(scan_video, on_error)
 

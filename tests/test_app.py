@@ -144,6 +144,26 @@ async def test_run_with_no_files(
 
 
 @pytest.mark.asyncio
+async def test_shared_video_warns_but_processes_both_songs(
+    app: App, input_dir: Path, mock_console: MagicMock
+) -> None:
+    input_dir.mkdir()
+    for name in ("Solo.txt", "Duet.txt"):
+        (input_dir / name).write_text("#VIDEO:v=dQw4w9WgXcQ\n")
+    app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
+    app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
+    await app.run()
+    mock_console.library_issue.assert_called_once()
+    assert mock_console.library_issue.call_args.kwargs["warning"] is True
+    name, reason = mock_console.library_issue.call_args.args
+    assert "dQw4w9WgXcQ" in reason
+    assert {name, reason.split()[-1]} == {"Solo.txt", "Duet.txt"}
+    mock_console.print_summary.assert_called_once_with(
+        processed=2, failures=[], skipped=[]
+    )
+
+
+@pytest.mark.asyncio
 async def test_invalid_ids_are_reported_separately(
     app: App, input_dir: Path, mock_console: MagicMock
 ) -> None:

@@ -73,10 +73,18 @@ class App:
             else:
                 fail(path, "Could not read input file")
 
+        def shared_video(path: Path, first: Path, video_id: str) -> None:
+            self._console.library_issue(
+                path.name,
+                f"Shares YouTube ID {video_id} with {first.name}",
+                warning=True,
+            )
+
         files = list(
             self._parser.iter_sources(
                 on_error=on_file_error,
                 on_skip=lambda path: skipped.append(path.name),
+                on_shared_video=shared_video,
             )
         )
 
@@ -126,7 +134,7 @@ class App:
         if base.parent.is_symlink():
             raise OSError("Song directory cannot be a symlink")
         settings = self._youtube_downloader.media_settings(video_id)
-        cached = await asyncio.to_thread(media_pair.cached_audio, base, settings)
+        cached = await asyncio.to_thread(media_pair.verified_pair, base, settings)
         base.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=base.parent) as directory:
             staged = Path(directory) / base.name
@@ -138,7 +146,7 @@ class App:
                     audio, gain = await _finish_before_cleanup(
                         asyncio.to_thread(
                             replaygain.stage,
-                            cached,
+                            cached.audio,
                             staged.parent,
                             on_analyze=lambda: update("Analyzing loudness"),
                         )
@@ -151,7 +159,7 @@ class App:
                 self._parser.write_file(file, audio=audio, directory=staged.parent)
                 if cached:
                     publish = asyncio.to_thread(
-                        media_pair.publish_update, staged, audio, base.parent
+                        media_pair.publish_update, cached, audio, Path(f"{staged}.txt")
                     )
                 else:
                     publish = asyncio.to_thread(

@@ -82,6 +82,37 @@ files and output folders. Keep `.usdb-media.sha256` in place. Verified
 media is reused, and tracks with valid gain and peak tags skip the scan.
 Missing or mismatched cache records still trigger a fresh download.
 
+## Check a library before karaoke
+
+Run `uv run usdb-downloader --check` to inspect finished song folders
+under `OUTPUT_DIR` offline. To check a library read-only with Docker:
+
+```sh
+docker compose run --rm --build -v "$PWD/songs/output:/app/output:ro" usdb-downloader --check
+```
+
+The check reads UTF-8 song headers, follows same-folder filenames and
+uses ffprobe to look for audio and referenced video streams. It warns
+about missing referenced covers, video issues and missing ReplayGain
+tags. Only MP3 and M4A tags are checked. Hidden subfolders and directory
+symlinks are skipped. Exit status 1 means a failed check or no songs.
+Warnings alone return 0. This quick check cannot verify every packet,
+lyric timing or playback in UltraStar Deluxe.
+
+The downloader warns when two inputs share a YouTube ID. `--check`
+also flags songs referencing the same audio filename in one folder.
+These warnings are advisory. Duets and other variants still work.
+
+## Normalize existing songs offline
+
+After reviewing `--check`, run `uv run usdb-downloader --normalize-only`
+or `docker compose run --rm --build usdb-downloader --normalize-only`.
+This writes track tags to referenced MP3 and M4A files under `OUTPUT_DIR`.
+It needs no USDB inputs, YouTube IDs or downloads. Shared tracks are
+processed once. Existing valid tags, lyrics, artwork and videos are left
+alone. If a downloader cache is present, both media hashes must match
+before tagging. Only the audio hash changes. Imported songs need no cache.
+
 ## Run without Docker
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/),
