@@ -653,7 +653,7 @@ async def test_media_retries_are_bounded(
         patch.object(YoutubeIE, "_real_extract", side_effect=extract) as extraction,
         patch.object(
             YoutubeDL,
-            "dl",
+            "urlopen",
             side_effect=HTTPError(MagicMock(status=status, reason="test")),
         ) as transfer,
         patch("usdb_downloader.youtube_downloader.asyncio.sleep"),
@@ -813,11 +813,77 @@ async def test_broken_transfer_is_explained(
     # yt-dlp's own downloader reports these as text, without the original error.
     with (
         patch.object(YoutubeIE, "_real_extract", return_value=info),
-        patch.object(YoutubeDL, "urlopen", side_effect=[reply]),
+        patch.object(YoutubeDL, "urlopen", side_effect=[reply] * 3) as transfer,
+        patch("yt_dlp.utils._utils.time.sleep"),
         pytest.raises(YoutubeDownloaderException) as failure,
     ):
         await youtube_downloader.download_audio(video_id, output_path)
     assert failure.value.reason == f"Audio download failed ({detail})"
+    assert transfer.call_count == (1 if isinstance(reply, Response) else 3)
+
+
+def test_temporary_lookup_failure_retries_twice() -> None:
+    error = ExtractorError("lookup failed", cause=TransportError("timeout"))
+    options: Any = dict(YoutubeDownloader._DEFAULT_COMMON_OPTS)
+    with (
+        YoutubeDL(options) as ydl,
+        patch.object(YoutubeIE, "_download_webpage", side_effect=error) as fetch,
+        patch("yt_dlp.utils._utils.time.sleep"),
+    ):
+        extractor: Any = YoutubeIE(ydl)
+        extractor._download_webpage_with_retries("https://example.invalid", "id")
+    assert fetch.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_exhausted_fragment_retries_never_publish_incomplete_audio(
+    youtube_downloader: YoutubeDownloader, video_id: str, output_path: Path
+) -> None:
+    urls = ["https://example.invalid/first", "https://example.invalid/second"]
+    stream = {
+        **_AUDIO_STREAM,
+        "protocol": "http_dash_segments",
+        "fragments": [{"url": url} for url in urls],
+    }
+    info = {"id": video_id, "title": "test", "formats": [stream]}
+
+    def fetch(request: Any) -> Response:
+        if request.url == urls[0]:
+            return Response(BytesIO(b"first"), urls[0], {})
+        raise HTTPError(MagicMock(status=503, reason="Unavailable"))
+
+    with (
+        patch.object(YoutubeIE, "_real_extract", return_value=info),
+        patch.object(YoutubeDL, "urlopen", side_effect=fetch) as transfer,
+        patch("yt_dlp.utils._utils.time.sleep"),
+        pytest.raises(YoutubeDownloaderException),
+    ):
+        await youtube_downloader.download_audio(video_id, output_path)
+    requests = [call.args[0].url for call in transfer.call_args_list]
+    assert requests.count(urls[0]) == 1
+    assert requests.count(urls[1]) == 3
+    assert not list(output_path.parent.iterdir())
+
+
+@pytest.mark.asyncio
+async def test_temporary_server_failure_recovers_without_new_lookup(
+    youtube_downloader: YoutubeDownloader, video_id: str, output_path: Path
+) -> None:
+    info = {"id": video_id, "title": "test", "formats": [_AUDIO_STREAM]}
+    replies = [
+        HTTPError(MagicMock(status=503, reason="Unavailable")),
+        Response(BytesIO(b"audio"), _AUDIO_STREAM["url"], {}),
+    ]
+    with (
+        patch.object(YoutubeIE, "_real_extract", return_value=info) as lookup,
+        patch.object(YoutubeDL, "urlopen", side_effect=replies) as transfer,
+        patch("yt_dlp.utils._utils.time.sleep") as sleep,
+    ):
+        audio = await youtube_downloader.download_audio(video_id, output_path)
+    assert audio.read_bytes() == b"audio"
+    assert transfer.call_count == 2
+    lookup.assert_called_once()
+    sleep.assert_called_once_with(1)
 
 
 @pytest.mark.asyncio

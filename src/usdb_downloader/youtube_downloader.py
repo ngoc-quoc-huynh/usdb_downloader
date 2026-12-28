@@ -49,6 +49,12 @@ class YoutubeDownloader:
         "noprogress": True,
         "no_color": True,
         "concurrent_fragment_downloads": 5,
+        # The HTTP downloader also fetches individual fragments. Keep one
+        # retry budget there so failures never restart a completed stream.
+        "retries": 2,
+        "extractor_retries": 2,
+        "retry_sleep_functions": {"http": 1},
+        "skip_unavailable_fragments": False,
         "logger": SilentLogger(),
     }
     _DEFAULT_VIDEO_OPTS: Final[Mapping[str, Any]] = {

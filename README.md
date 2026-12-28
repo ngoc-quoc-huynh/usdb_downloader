@@ -27,7 +27,9 @@ keeps the original lyrics and timing.
    ```
 
    Progress is shown while it runs. Encoding the video usually takes the
-   longest. At the end, a summary lists:
+   longest. Temporary connection and server errors during media transfer
+   get up to two retries, one second apart. A missing fragment fails the
+   download to avoid gaps in the song. At the end, a summary lists:
 
    - **Failed songs**, with the reason for each.
    - **Skipped** files, which have no valid YouTube ID.
