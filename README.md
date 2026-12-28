@@ -54,8 +54,12 @@ songs/output/Artist - Song/
   downloader creates a 192 kbps MP3.
 - **Video** is a silent HEVC MP4 up to 1080p. Songs need a compatible WebM
   video stream on YouTube.
-- **Cover art** is optional. Follow the printed search link and save the image
-  as `Artist - Song.jpg` in the same folder.
+- **Cover art** is optional. The downloader keeps same-name artwork in the
+  output folder, then looks beside the input text file for a matching
+  `.jpg`, `.jpeg` or `.png`, then checks the audio for embedded art.
+  New covers are copied unchanged (up to 8 MiB and 16 megapixels).
+  If none is usable, follow the search link and save the image under
+  the filename in the output song’s `#COVER` line.
 
 Run the same command after editing lyrics or timing. Unchanged media is
 reused. To force a fresh download, remove `.usdb-media.sha256` from that

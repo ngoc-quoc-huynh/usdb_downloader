@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import shutil
@@ -301,6 +302,7 @@ async def test_normalize_once_and_reuse_pair(
 
     if cached:
         # A previous downloader run predating ReplayGain.
+        source.with_suffix(".jpg").write_bytes(b"broken cover")
         base.parent.mkdir(parents=True)
         staged = tmp_path / "old" / "Song"
         staged.parent.mkdir()
@@ -315,7 +317,12 @@ async def test_normalize_once_and_reuse_pair(
     await app.run()
     audio = base.with_suffix(ext)
     assert media_pair.cached_audio(base, settings) == audio
-    gain = _probe(audio)["format"]["tags"]["replaygain_track_gain"]
+    probe = _probe(audio)
+    gain = probe["format"]["tags"]["replaygain_track_gain"]
+    image = base.with_suffix(".png").read_bytes()
+    assert [p["data_hash"] for p in probe["packets"] if p["stream_index"] == 1] == [
+        f"SHA256:{hashlib.sha256(image).hexdigest()}"
+    ]
     first = messages.getvalue()
     assert first.index("Checking ReplayGain") < first.index("Analyzing loudness")
     assert first.index("Analyzing loudness") < first.index("Saving song files")
@@ -323,7 +330,10 @@ async def test_normalize_once_and_reuse_pair(
         f"ReplayGain tags written ({gain})"
     )
     assert "ReplayGain already present" not in first
-    assert "#GAP:123" in base.with_suffix(".txt").read_text(encoding="utf-8")
+    song = base.with_suffix(".txt").read_text(encoding="utf-8")
+    assert "#GAP:123" in song
+    assert "#COVER:Song.png" in song
+    assert "Search for cover" not in first
     original = {p.name: p.read_bytes() for p in base.parent.iterdir()}
     await app.run()
     second = messages.getvalue()[len(first) :]

@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from usdb_downloader import media_pair, replaygain
+from usdb_downloader import cover, media_pair, replaygain
 from usdb_downloader.parser import Parser, SongReadError
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -117,7 +117,6 @@ class App:
                     else:
                         fail(source, "Could not save song files")
                 else:
-                    self._search_cover(source.stem)
                     self._console.print_song_success()
                     processed += 1
 
@@ -155,19 +154,31 @@ class App:
                 audio, gain = await self._download_and_tag(video_id, staged)
             if gain is None:
                 self._console.print_song_step("ReplayGain already present")
-            with self._console.print_song_step_spinner("Saving song files"):
+
+            def save_song() -> Path | None:
+                artwork, image = cover.find(source, audio, base)
+                if artwork:
+                    file.headers["COVER"] = artwork.name
                 self._parser.write_file(file, audio=audio, directory=staged.parent)
                 if cached:
-                    publish = asyncio.to_thread(
-                        media_pair.publish_update, cached, audio, Path(f"{staged}.txt")
-                    )
+                    media_pair.publish_update(cached, audio, Path(f"{staged}.txt"))
                 else:
-                    publish = asyncio.to_thread(
-                        media_pair.publish, staged, audio, base.parent, settings
-                    )
-                await _finish_before_cleanup(publish)
+                    media_pair.publish(staged, audio, base.parent, settings)
+                if artwork and image:
+                    try:
+                        cover.save(artwork, image)
+                    except OSError:
+                        return None
+                return artwork
+
+            with self._console.print_song_step_spinner("Saving song files"):
+                artwork = await _finish_before_cleanup(asyncio.to_thread(save_song))
             if gain is not None:
                 self._console.print_song_step(f"ReplayGain tags written ({gain})")
+            if artwork:
+                self._console.print_song_step(f"Cover art: {artwork.name}")
+            else:
+                self._search_cover(source.stem)
 
     async def _download_and_tag(
         self, video_id: str, staged: Path

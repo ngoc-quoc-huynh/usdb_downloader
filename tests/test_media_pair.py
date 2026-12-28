@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
 import threading
 from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from mutagen.id3 import APIC, ID3, PictureType
 
-from usdb_downloader import media_pair, replaygain
+from usdb_downloader import cover, media_pair, replaygain
 from usdb_downloader.app import App
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -88,6 +91,56 @@ class SongRun:
 @pytest.fixture
 def song_run(tmp_path: Path, monkeypatch: MonkeyPatch) -> SongRun:
     return SongRun(tmp_path, monkeypatch)
+
+
+def test_ambiguous_embedded_front_covers_are_ignored(tmp_path: Path) -> None:
+    audio = tmp_path / "song.mp3"
+    tags: Any = ID3()
+    for desc in ("original", "remaster"):
+        tags.add(APIC(type=PictureType.COVER_FRONT, desc=desc, data=desc.encode()))
+    tags.save(audio)
+    assert cover._embedded(audio) is None
+
+
+@pytest.mark.asyncio
+async def test_input_cover_is_copied_once_and_user_edits_win(song_run: SongRun) -> None:
+    if not shutil.which("ffmpeg"):
+        pytest.skip("FFmpeg is required")
+    image = song_run.song.with_suffix(".jpg")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=16x16",
+            "-frames:v",
+            "1",
+            str(image),
+        ],
+        check=True,
+        timeout=10,
+    )
+    await song_run.run()
+    assert song_run.cover_path.read_bytes() == image.read_bytes()
+    song_run.cover_path.write_bytes(b"custom cover")
+    with pytest.raises(FileExistsError):
+        cover.save(song_run.cover_path, image.read_bytes())
+    await song_run.run()
+    assert song_run.cover_path.read_bytes() == b"custom cover"
+    assert song_run.audio.await_count == 1
+    song_run.console.print_search_cover.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_invalid_cover_leaves_manual_search_available(song_run: SongRun) -> None:
+    song_run.song.with_suffix(".jpg").write_bytes(b"\xff\xd8\xfftruncated")
+    await song_run.run()
+    assert not song_run.cover_path.exists()
+    song_run.console.print_search_cover.assert_called_once()
+    song_run.console.print_song_success.assert_called_once()
 
 
 @pytest.mark.asyncio
