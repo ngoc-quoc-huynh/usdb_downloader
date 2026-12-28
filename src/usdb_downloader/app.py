@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from usdb_downloader import media_pair
+from usdb_downloader import media_pair, replaygain
 from usdb_downloader.parser import Parser, SongReadError
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -97,6 +97,9 @@ class App:
                     on_file_error(source, error.__cause__)
                 except YoutubeDownloaderException as error:
                     fail(source, error.reason)
+                except replaygain.ReplayGainError:
+                    logger.error("Could not measure or tag audio for %s", source.stem)
+                    fail(source, "Could not measure or tag audio for ReplayGain")
                 except OSError as error:
                     logger.error("Could not save song %s: %s", source.stem, error)
                     if isinstance(error, PermissionError):
@@ -129,24 +132,70 @@ class App:
             staged = Path(directory) / base.name
             if cached:
                 self._console.print_song_step("Reusing verified audio and video")
-                with self._console.print_song_step_spinner("Saving song files"):
-                    self._parser.write_file(file, audio=cached, directory=staged.parent)
-                    Path(f"{staged}.txt").replace(f"{base}.txt")
-                return
-
-            with self._console.download_progress(video_id) as on_progress:
-                audio = await _finish_before_cleanup(
-                    self._youtube_downloader.download_pair(
-                        video_id, staged, on_progress=on_progress
+                with self._console.print_song_step_spinner(
+                    "Checking ReplayGain"
+                ) as update:
+                    audio, gain = await _finish_before_cleanup(
+                        asyncio.to_thread(
+                            replaygain.stage,
+                            cached,
+                            staged.parent,
+                            on_analyze=lambda: update("Analyzing loudness"),
+                        )
                     )
-                )
+            else:
+                audio, gain = await self._download_and_tag(video_id, staged)
+            if gain is None:
+                self._console.print_song_step("ReplayGain already present")
             with self._console.print_song_step_spinner("Saving song files"):
                 self._parser.write_file(file, audio=audio, directory=staged.parent)
-                await _finish_before_cleanup(
-                    asyncio.to_thread(
+                if cached:
+                    publish = asyncio.to_thread(
+                        media_pair.publish_update, staged, audio, base.parent
+                    )
+                else:
+                    publish = asyncio.to_thread(
                         media_pair.publish, staged, audio, base.parent, settings
                     )
+                await _finish_before_cleanup(publish)
+            if gain is not None:
+                self._console.print_song_step(f"ReplayGain tags written ({gain})")
+
+    async def _download_and_tag(
+        self, video_id: str, staged: Path
+    ) -> tuple[Path, str | None]:
+        gain = None
+        with self._console.download_progress(video_id) as on_progress:
+
+            def report(stage: str) -> None:
+                if on_progress:
+                    on_progress("audio", stage, None, None, None)
+                else:
+                    logger.info("%s", stage)
+
+            def process_audio(path: Path) -> None:
+                nonlocal gain
+                report("Checking ReplayGain")
+                try:
+                    _, gain = replaygain.stage(
+                        path,
+                        staged.parent,
+                        on_analyze=lambda: report("Analyzing loudness"),
+                    )
+                except replaygain.ReplayGainError as error:
+                    raise YoutubeDownloaderException(
+                        reason="Could not measure or tag audio for ReplayGain"
+                    ) from error
+
+            audio = await _finish_before_cleanup(
+                self._youtube_downloader.download_pair(
+                    video_id,
+                    staged,
+                    on_progress=on_progress,
+                    process_audio=process_audio,
                 )
+            )
+        return audio, gain
 
     def _search_cover(self, name: str) -> None:
         encoded_query = urllib.parse.quote(f"{name} Spotify Cover")

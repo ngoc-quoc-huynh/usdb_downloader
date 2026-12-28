@@ -3,13 +3,18 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from typing import TYPE_CHECKING
+from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 
+from usdb_downloader import replaygain
 from usdb_downloader.app import App
 from usdb_downloader.parser import File
 from usdb_downloader.youtube_downloader import YoutubeDownloaderException
+
+if TYPE_CHECKING:
+    from usdb_downloader.progress import ProgressCallback
 
 
 def mock_songs(app: App, files: list[File]) -> None:
@@ -19,10 +24,18 @@ def mock_songs(app: App, files: list[File]) -> None:
 
 
 async def write_audio(
-    *, video_id: str, output_path: Path, info: object = None, on_progress: object = None
+    *,
+    video_id: str,
+    output_path: Path,
+    info: object = None,
+    on_progress: ProgressCallback | None = None,
 ) -> Path:
+    if on_progress:
+        on_progress("audio", "downloading", 50, None, None)
     audio = output_path.parent / f"{output_path.name}.mp3"
     audio.write_bytes(b"audio")
+    if on_progress:
+        on_progress("audio", "finished", 100, None, None)
     return audio
 
 
@@ -48,7 +61,7 @@ def mock_console() -> MagicMock:
 
     @contextmanager
     def spinner_ctx(message: str):
-        yield
+        yield console.print_song_step
 
     console.print_song_step_spinner.side_effect = spinner_ctx
 
@@ -65,7 +78,15 @@ def app(
     input_dir: Path,
     output_dir: Path,
     mock_console: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> App:
+    # These download doubles produce placeholder bytes, not encoded audio.
+    def unchanged(
+        audio: Path, directory: Path, *, on_analyze: object
+    ) -> tuple[Path, None]:
+        return audio, None
+
+    monkeypatch.setattr(replaygain, "stage", unchanged)
     instance = App(input_dir=input_dir, output_dir=output_dir, console=mock_console)
     instance._youtube_downloader.extract_pair = AsyncMock(return_value=({}, {}))
     return instance
@@ -225,7 +246,7 @@ async def test_run_with_single_file_success(
         video_id="dQw4w9WgXcQ",
         output_path=audio_path,
         info={},
-        on_progress=mock_console.progress_callback,
+        on_progress=ANY,
     )
     app._youtube_downloader.download_video.assert_called_once_with(
         video_id="dQw4w9WgXcQ",
@@ -240,6 +261,17 @@ async def test_run_with_single_file_success(
         download_pair.await_args.kwargs["on_progress"] is mock_console.progress_callback
     )
     mock_console.print_song_step_spinner.assert_called_once_with("Saving song files")
+    assert [
+        event
+        for event in mock_console.progress_callback.call_args_list
+        if event.args[0] == "audio"
+    ] == [
+        call("audio", "preparing", None, None, None),
+        call("audio", "downloading", 50, None, None),
+        call("audio", "Checking ReplayGain", None, None, None),
+        call("audio", "finished", 100.0, None, None),
+    ]
+    mock_console.print_song_step.assert_any_call("ReplayGain already present")
 
     mock_console.print_song_success.assert_called_once()
     mock_console.print_search_cover.assert_called_once_with(
@@ -384,6 +416,12 @@ async def test_run_waits_for_sibling_download_after_failure(
 
     assert sibling_finished.is_set()
     assert second_song_started.is_set()
+    assert (
+        mock_console.progress_callback.call_args_list.count(
+            call("audio", "Checking ReplayGain", None, None, None)
+        )
+        == 1
+    )
     mock_console.print_summary.assert_called_once_with(
         processed=1,
         skipped=[],

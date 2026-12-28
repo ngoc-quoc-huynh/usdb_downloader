@@ -50,13 +50,31 @@ def cached_audio(base: Path, settings: bytes) -> Path | None:
     return None
 
 
+def _write_record(audio: Path, key: str, video_hash: str) -> Path:
+    record = audio.parent / _RECORD
+    record.write_text(
+        f"{audio.suffix} {key} {_digest(audio)} {video_hash}\n", encoding="ascii"
+    )
+    return record
+
+
+def publish_update(staged: Path, audio: Path, destination: Path) -> None:
+    """Keep the verified video and its hash when tagging an existing pair."""
+    text = Path(f"{staged}.txt")
+    if audio.parent == destination:
+        text.replace(destination / text.name)
+        return
+    old = _read_record(destination / staged.name)
+    if not old or old.audio.name != audio.name:
+        raise OSError("Media record changed")
+    record = _write_record(audio, old.settings, old.video_hash)
+    # Commit the audio last so it stays in place even during a failed update.
+    _replace([text, record, audio], destination)
+
+
 def publish(staged: Path, audio: Path, destination: Path, settings: bytes) -> None:
     video = Path(f"{staged}.mp4")
-    record = staged.parent / _RECORD
-    key = hashlib.sha256(settings).hexdigest()
-    record.write_text(
-        f"{audio.suffix} {key} {_digest(audio)} {_digest(video)}\n", encoding="ascii"
-    )
+    record = _write_record(audio, hashlib.sha256(settings).hexdigest(), _digest(video))
     sources = [audio, video, Path(f"{staged}.txt"), record]
     # Retire an obsolete track only when the previous record identifies its bytes.
     old = _read_record(destination / staged.name)
@@ -67,6 +85,12 @@ def publish(staged: Path, audio: Path, destination: Path, settings: bytes) -> No
                 obsolete = old.audio
         except OSError:
             pass
+    _replace(sources, destination, obsolete)
+
+
+def _replace(
+    sources: list[Path], destination: Path, obsolete: Path | None = None
+) -> None:
     # Keep backups outside staging so even a failed rollback leaves them intact.
     backup = Path(mkdtemp(prefix=".previous-", dir=destination))
     replaced: list[Path] = []
@@ -75,6 +99,10 @@ def publish(staged: Path, audio: Path, destination: Path, settings: bytes) -> No
             target = destination / source.name
             if target.is_symlink() or (target.exists() and not target.is_file()):
                 raise OSError(f"Invalid media destination: {target.name}")
+            if source == sources[-1] and obsolete is None:
+                # The final replace is atomic. No later operation needs rollback.
+                source.replace(target)
+                break
             if target.exists():
                 target.replace(backup / target.name)
             replaced.append(target)

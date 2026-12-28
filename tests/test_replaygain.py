@@ -1,0 +1,335 @@
+import json
+import math
+import shutil
+import subprocess
+from io import StringIO
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from mutagen.id3 import ID3, TXXX
+from mutagen.mp4 import MP4, MP4FreeForm
+from rich.console import Console as RichConsole
+
+from usdb_downloader import media_pair, replaygain
+from usdb_downloader.app import App
+from usdb_downloader.console import Console
+from usdb_downloader.youtube_downloader import YoutubeDownloader
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _encode(path: Path, signal: str, *, movflags: str = "+faststart") -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+    codec = "aac" if path.suffix == ".m4a" else "libmp3lame"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-f",
+            "lavfi",
+            "-i",
+            f"aevalsrc={signal}:s=48000:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=16x16:d=0.04",
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-ac",
+            "2",
+            "-c:a",
+            codec,
+            "-b:a",
+            "192k",
+            "-c:v",
+            "png",
+            "-disposition:v",
+            "attached_pic",
+            "-metadata",
+            "title=Keep me",
+            "-metadata",
+            "artist=Test",
+            "-metadata",
+            "comment=Keep this too",
+            *(["-movflags", movflags] if path.suffix == ".m4a" else []),
+            str(path),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
+def _probe(path: Path) -> dict[str, Any]:
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_packets",
+            "-show_data_hash",
+            "sha256",
+            "-show_entries",
+            "packet=stream_index,pts,dts,duration,data_hash:"
+            "stream=codec_name,start_time,duration,time_base:stream_side_data=side_data_type:"
+            "format=duration,start_time:format_tags",
+            "-of",
+            "json",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    return json.loads(result.stdout)
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_fragmented_m4a_offsets(tmp_path: Path, relative: bool) -> None:
+    audio = tmp_path / "fragmented.m4a"
+    flags = "+empty_moov+frag_every_frame"
+    if relative:
+        flags += "+default_base_moof"
+    _encode(audio, "0.1*sin(2*PI*440*t)", movflags=flags)
+    original = audio.read_bytes()
+    assert original.count(b"moof") > 1
+    before = _probe(audio)
+    if relative:
+        replaygain.stage(audio, tmp_path)
+        assert "replaygain_track_gain" in _probe(audio)["format"]["tags"]
+    else:
+        with pytest.raises(replaygain.ReplayGainError):
+            replaygain.stage(audio, tmp_path)
+        assert audio.read_bytes() == original
+    assert _probe(audio)["packets"] == before["packets"]
+
+
+def test_preserves_distinct_id3v1_footer(tmp_path: Path) -> None:
+    audio = tmp_path / "legacy.mp3"
+    _encode(audio, "0.1*sin(2*PI*440*t)")
+    footer = b"TAGLegacy title".ljust(128, b"\0")
+    with audio.open("ab") as stream:
+        stream.write(footer)
+    replaygain.stage(audio, tmp_path)
+    assert audio.read_bytes().endswith(footer)
+    tags = _probe(audio)["format"]["tags"]
+    assert tags["title"] == "Keep me"
+    assert "replaygain_track_gain" in tags
+
+
+@pytest.mark.parametrize("ext", [".m4a", ".mp3"])
+@pytest.mark.parametrize("amplitude", [0.02, 0.8])
+def test_normalization_preserves_packets_timing_and_artwork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str, amplitude: float
+) -> None:
+    audio = tmp_path / f"Song [1] 100%{ext}"
+    _encode(audio, f"{amplitude}*sin(2*PI*1000*t)")
+    before = _probe(audio)
+    original = audio.read_bytes()
+    directory = tmp_path / "stage"
+    directory.mkdir()
+    tagged, staged_gain = replaygain.stage(audio, directory)
+    assert audio.read_bytes() == original
+    after = _probe(tagged)
+    tags = after["format"]["tags"]
+    assert staged_gain == tags["replaygain_track_gain"]
+    gain = float(tags.pop("replaygain_track_gain").removesuffix(" dB"))
+    peak = float(tags.pop("replaygain_track_peak"))
+    assert gain > 0 if amplitude < 0.1 else gain < 0
+    assert peak * 10 ** (gain / 20) <= 1
+    assert tags["title"] == "Keep me"
+    assert len(before["streams"]) == 2
+    assert len(before["packets"]) > 50
+    assert all("data_hash" in packet for packet in before["packets"])
+    # Some ffprobe builds also export these tags as audio stream side data.
+    for data in after["streams"][0].pop("side_data_list", []):
+        assert data["side_data_type"] == "Replay Gain"
+    assert before == after
+
+    measured = _playback_levels(tagged, gain)
+    assert float(measured["input_i"]) == pytest.approx(-18, abs=0.2)
+    measure = MagicMock(side_effect=AssertionError("Repeated scan"))
+    monkeypatch.setattr(replaygain, "_measure", measure)
+    updated = tagged.read_bytes()
+    assert replaygain.stage(tagged, tmp_path) == (tagged, None)
+    assert tagged.read_bytes() == updated
+    assert not measure.called
+
+
+def _playback_levels(tagged: Path, gain: float) -> dict[str, str]:
+    """Independently meter decoded audio with the tagged gain applied."""
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-i",
+            str(tagged),
+            "-vn",
+            "-af",
+            f"volume={gain}dB,loudnorm=print_format=json",
+            "-f",
+            "null",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    report = result.stderr[result.stderr.rindex(b"{") : result.stderr.rindex(b"}") + 1]
+    return json.loads(report)
+
+
+@pytest.mark.parametrize("ext", [".m4a", ".mp3"])
+def test_peak_caps_gain_for_transient(tmp_path: Path, ext: str) -> None:
+    audio = tmp_path / f"transient{ext}"
+    _encode(audio, r"if(between(t\,0.5\,0.502)\,0.95\,0.005)*sin(2*PI*1000*t)")
+    replaygain.stage(audio, tmp_path)
+    tags = _probe(audio)["format"]["tags"]
+    gain = float(tags["replaygain_track_gain"].split()[0])
+    peak_db = 20 * math.log10(float(tags["replaygain_track_peak"]))
+    assert gain + peak_db == pytest.approx(-0.1, abs=0.001)
+    measured = _playback_levels(audio, gain)
+    assert float(measured["input_tp"]) <= 0
+    assert float(measured["input_i"]) < -18
+
+
+@pytest.mark.parametrize("ext", [".m4a", ".mp3"])
+def test_corrupt_audio_is_untouched(tmp_path: Path, ext: str) -> None:
+    audio = tmp_path / f"broken{ext}"
+    audio.write_bytes(b"not audio")
+    with pytest.raises(replaygain.ReplayGainError):
+        replaygain.stage(audio, tmp_path)
+    assert audio.read_bytes() == b"not audio"
+
+
+def test_padding_after_the_last_frame_does_not_block_tagging(tmp_path: Path) -> None:
+    audio = tmp_path / "padded.mp3"
+    _encode(audio, "0.1*sin(2*PI*440*t)")
+    with audio.open("ab") as stream:
+        stream.write(bytes(4000))
+    _, gain = replaygain.stage(audio, tmp_path)
+    assert gain is not None
+
+
+def test_silence_is_not_given_an_extreme_boost(tmp_path: Path) -> None:
+    audio = tmp_path / "quiet.m4a"
+    _encode(audio, "0")
+    original = audio.read_bytes()
+    with pytest.raises(replaygain.ReplayGainError):
+        replaygain.stage(audio, tmp_path)
+    assert audio.read_bytes() == original
+
+
+def test_partial_metadata_write_only_affects_private_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "song.mp3"
+    _encode(audio, "0.1*sin(2*PI*440*t)")
+    original = audio.read_bytes()
+    directory = tmp_path / "stage"
+    directory.mkdir()
+
+    def interrupted(tags: object, path: Path, **kwargs: object) -> None:
+        path.write_bytes(b"partial")
+        raise OSError("Disk full")
+
+    monkeypatch.setattr(ID3, "save", interrupted)
+    with pytest.raises(replaygain.ReplayGainError):
+        replaygain.stage(audio, directory)
+    assert audio.read_bytes() == original
+    assert (directory / audio.name).read_bytes() == b"partial"
+
+
+@pytest.mark.parametrize("ext", [".m4a", ".mp3"])
+@pytest.mark.parametrize("peak", ["0.9", "NaN", "0", ""])
+def test_existing_track_tags(tmp_path: Path, ext: str, peak: str) -> None:
+    audio = tmp_path / f"tagged{ext}"
+    _encode(audio, "0.1*sin(2*PI*440*t)")
+    values = {"REPLAYGAIN_TRACK_GAIN": "+1.25 dB", "REPLAYGAIN_ALBUM_GAIN": "2 dB"}
+    if peak:
+        values["REPLAYGAIN_TRACK_PEAK"] = peak
+    if ext == ".m4a":
+        mp4: Any = MP4(audio)
+        for key, value in values.items():
+            mp4[f"----:com.apple.iTunes:{key}"] = [MP4FreeForm(value.encode())]
+        mp4.save()
+    else:
+        id3: Any = ID3(audio)
+        for key, value in values.items():
+            id3.add(TXXX(encoding=0, desc=key, text=value))
+        id3.save(v2_version=3)
+    original = audio.read_bytes()
+    replaygain.stage(audio, tmp_path)
+    tags = _probe(audio)["format"]["tags"]
+    assert tags["REPLAYGAIN_ALBUM_GAIN"] == "2 dB"
+    if peak == "0.9":
+        assert audio.read_bytes() == original
+    else:
+        assert "REPLAYGAIN_TRACK_GAIN" not in tags
+        assert float(tags["replaygain_track_peak"]) > 0
+    if ext == ".mp3":
+        assert audio.read_bytes()[:4] == b"ID3\x03"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ext", [".m4a", ".mp3"])
+@pytest.mark.parametrize("cached", [True, False])
+async def test_normalize_once_and_reuse_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str, cached: bool
+) -> None:
+    output = tmp_path / "output"
+    base = output / "Song" / "Song"
+    source = tmp_path / "Song.txt"
+    source.write_text("#VIDEO:v=dQw4w9WgXcQ\n#GAP:123\n", encoding="utf-8")
+    messages = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(file=messages, force_interactive=False, width=100)
+    app = App(tmp_path, output, console)
+    settings = YoutubeDownloader.media_settings("dQw4w9WgXcQ")
+
+    def download(output_path: Path, **kwargs: object) -> Path:
+        audio = output_path.with_suffix(ext)
+        _encode(audio, "0.02*sin(2*PI*440*t)")
+        output_path.with_suffix(".mp4").write_bytes(b"video")
+        return audio
+
+    if cached:
+        # A previous downloader run predating ReplayGain.
+        base.parent.mkdir(parents=True)
+        staged = tmp_path / "old" / "Song"
+        staged.parent.mkdir()
+        staged.with_suffix(".txt").write_bytes(b"old")
+        media_pair.publish(staged, download(staged), base.parent, settings)
+    fetch = AsyncMock(side_effect=download)
+    app._youtube_downloader.extract_pair = AsyncMock(return_value=({}, {}))
+    app._youtube_downloader.download_audio = fetch
+    app._youtube_downloader.download_video = AsyncMock()
+    measure = MagicMock(wraps=replaygain._measure)
+    monkeypatch.setattr(replaygain, "_measure", measure)
+    await app.run()
+    audio = base.with_suffix(ext)
+    assert media_pair.cached_audio(base, settings) == audio
+    gain = _probe(audio)["format"]["tags"]["replaygain_track_gain"]
+    first = messages.getvalue()
+    assert first.index("Checking ReplayGain") < first.index("Analyzing loudness")
+    assert first.index("Analyzing loudness") < first.index("Saving song files")
+    assert first.index("Saving song files") < first.index(
+        f"ReplayGain tags written ({gain})"
+    )
+    assert "ReplayGain already present" not in first
+    assert "#GAP:123" in base.with_suffix(".txt").read_text(encoding="utf-8")
+    original = {p.name: p.read_bytes() for p in base.parent.iterdir()}
+    await app.run()
+    second = messages.getvalue()[len(first) :]
+    assert "ReplayGain already present" in second
+    assert "Analyzing loudness" not in second
+    assert "ReplayGain tags written" not in second
+    assert {p.name: p.read_bytes() for p in base.parent.iterdir()} == original
+    assert fetch.await_count == (0 if cached else 1)
+    assert measure.call_count == 1

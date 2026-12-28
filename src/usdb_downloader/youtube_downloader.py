@@ -20,7 +20,7 @@ from usdb_downloader.failure_reason import failure_reason
 from usdb_downloader.silent_logger import SilentLogger
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from yt_dlp.extractor.common import _InfoDict as MediaInfo
 
@@ -114,6 +114,7 @@ class YoutubeDownloader:
         output_path: Path,
         *,
         on_progress: ProgressCallback | None = None,
+        process_audio: Callable[[Path], None] | None = None,
     ) -> Path:
         if on_progress is not None:
             for kind in ("audio", "video"):
@@ -125,19 +126,52 @@ class YoutubeDownloader:
                 for kind in ("audio", "video"):
                     on_progress(kind, "failed", None, None, None)
             raise
-        audio, video = await asyncio.gather(
-            self.download_audio(
-                video_id=video_id,
-                output_path=output_path,
-                info=audio_info,
-                on_progress=on_progress,
-            ),
+
+        def audio_progress(
+            kind: str,
+            stage: str,
+            percent: float | None,
+            speed: float | None,
+            eta: float | None,
+        ) -> None:
+            if on_progress and stage != "finished":
+                on_progress(kind, stage, percent, speed, eta)
+
+        video_task = asyncio.create_task(
             self.download_video(
                 video_id=video_id,
                 output_path=output_path,
                 info=video_info,
                 on_progress=on_progress,
-            ),
+            )
+        )
+
+        async def audio_track() -> Path:
+            path = await self.download_audio(
+                video_id=video_id,
+                output_path=output_path,
+                info=audio_info,
+                on_progress=audio_progress
+                if process_audio and on_progress
+                else on_progress,
+            )
+            if process_audio:
+                # Don't start a scan for a pair we already know can't be saved.
+                if video_task.done() and video_task.exception() is not None:
+                    return path
+                try:
+                    await asyncio.to_thread(process_audio, path)
+                except Exception:
+                    if on_progress:
+                        on_progress("audio", "failed", None, None, None)
+                    raise
+                if on_progress:
+                    on_progress("audio", "finished", 100.0, None, None)
+            return path
+
+        audio, video = await asyncio.gather(
+            audio_track(),
+            video_task,
             return_exceptions=True,
         )
         # A routine transfer failure must not hide a bug in the other worker.

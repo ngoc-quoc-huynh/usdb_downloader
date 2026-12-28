@@ -126,6 +126,38 @@ def test_disabled_progress_skips_hooks() -> None:
         assert update is None
 
 
+def test_replaygain_updates_one_spinner_on_narrow_terminals() -> None:
+    console = Console(True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=32)
+    console.print_song_count(1)
+    with patch("usdb_downloader.console.Live") as live, console.batch_progress():
+        render = live.call_args.kwargs["get_renderable"]
+        with console.print_song_step_spinner("Checking ReplayGain") as update:
+            spinner = render().renderables[0]
+            assert spinner.text.plain == "Checking ReplayGain"
+            refresh = live.return_value.__enter__.return_value.refresh
+            refresh.reset_mock()
+            update("Analyzing loudness")
+            refresh.assert_called_once()
+            assert render().renderables[0] is spinner
+            assert spinner.text.plain == "Analyzing loudness"
+            assert "ETA" not in render().renderables[-1].plain
+        live.assert_called_once()
+
+
+def test_verbose_replaygain_steps_are_logged_without_a_spinner() -> None:
+    console = Console(False)
+    with patch("usdb_downloader.console.logger") as logger:
+        with console.print_song_step_spinner("Checking ReplayGain") as update:
+            update("Analyzing loudness")
+        console.print_song_step("ReplayGain tags written (-4.20 dB)")
+    assert [entry.args[1] for entry in logger.info.call_args_list] == [
+        "Checking ReplayGain",
+        "Analyzing loudness",
+        "ReplayGain tags written (-4.20 dB)",
+    ]
+
+
 def test_slow_audio_sets_lower_bound_on_batch_eta() -> None:
     console = Console(True)
     console._console = RichConsole(file=StringIO(), force_interactive=True, width=80)

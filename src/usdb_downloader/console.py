@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from math import floor
 from threading import Lock
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
     from usdb_downloader.progress import ProgressCallback
+
+logger = logging.getLogger(__name__)
 
 _COMPACT_WIDTH = 56
 _ALIGNED_WIDTH = 79  # Track bars have their full width from here on.
@@ -103,7 +106,10 @@ def _transfer_line(
     line = Text(prefix)
     if stage not in ("downloading", "encoding"):
         style = {"finished": "green", "failed": "red"}.get(stage, "cyan")
-        line.append("✓ Finished" if stage == "finished" else stage.capitalize(), style)
+        line.append(
+            "✓ Finished" if stage == "finished" else stage[:1].upper() + stage[1:],
+            style,
+        )
         return line
 
     action = stage.capitalize()
@@ -206,7 +212,10 @@ class Console:
             self._print(_batch_line(self._batch))
 
     def print_song_step(self, message: str) -> None:
-        self._print(f"  ├─ {escape(message)}")
+        if self._enabled:
+            self._print(f"  ├─ {escape(message)}")
+        else:
+            logger.info("%s", safe_text(message))
 
     @contextmanager
     def download_progress(self, video_id: str) -> Generator[ProgressCallback | None]:
@@ -236,7 +245,7 @@ class Console:
             if not self._console.is_interactive and (
                 previous is None or previous.stage != stage
             ):
-                self._print(f"  │  {kind.title()}  {stage.capitalize()}")
+                self._print(f"  │  {kind.title()}  {stage[:1].upper() + stage[1:]}")
 
         def render() -> Text:
             width = self._console.width
@@ -324,11 +333,16 @@ class Console:
         self._print(f"\n[red]✗ {escape(message)}[/red]")
 
     @contextmanager
-    def print_song_step_spinner(self, message: str) -> Generator[None]:
+    def print_song_step_spinner(self, message: str) -> Generator[Callable[[str], None]]:
         if self._enabled and self._console.is_interactive:
             spinner = Spinner("dots", text=Text(safe_text(message)))
             if self._batch:
                 self._batch.saving = True
+
+            def update(label: str) -> None:
+                spinner.update(text=Text(safe_text(label)))
+                if self._live:
+                    self._live.refresh()
 
             def render() -> Group:
                 if self._batch:
@@ -338,10 +352,10 @@ class Console:
                 return Group(spinner)
 
             with self._show(render):
-                yield
+                yield update
         else:
             self.print_song_step(message)
-            yield
+            yield self.print_song_step
 
     def print_search_cover(self, name: str, url: str) -> None:
         url = safe_text(url)

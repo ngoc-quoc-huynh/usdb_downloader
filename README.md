@@ -59,11 +59,33 @@ Run the same command after editing lyrics or timing. Unchanged media is
 reused. To force a fresh download, remove `.usdb-media.sha256` from that
 song’s output folder.
 
+## Consistent playback volume
+
+In [UltraStar Deluxe](https://usdx.eu/docs/loudness-normalization/), set
+**Tools → Options → Sound → ReplayGain** to **On**. This applies to song
+audio. Menu music and sound effects have separate volume controls.
+
+The downloader measures each M4A or MP3 once with FFmpeg and writes track
+ReplayGain tags with Mutagen (included with yt-dlp). Playback targets
+−18 LUFS. Tracks with high peaks may play quieter to avoid clipping.
+Analysis starts as soon as the audio is ready, even if the video is
+still encoding. The CLI shows this step and reports the gain in dB
+after saving, or tells you when it reuses existing ReplayGain tags.
+Tagging leaves the encoded audio and timing unchanged. If a fragmented
+M4A uses absolute offsets that cannot be updated safely, the downloader
+reports a failure and leaves existing files untouched.
+
+For existing downloads, rerun the same command with the original input
+files and output folders. Keep `.usdb-media.sha256` in place. Verified
+media is reused, and tracks with valid gain and peak tags skip the scan.
+Missing or mismatched cache records still trigger a fresh download.
+
 ## Run without Docker
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/),
-Python 3.15 or newer, and [FFmpeg](https://ffmpeg.org/) with libx265 and
-MP3 encoding support. Use the same input and output folders as above.
+Python 3.15 or newer, and [FFmpeg](https://ffmpeg.org/) with libx265,
+MP3 encoding and [ebur128](https://ffmpeg.org/ffmpeg-filters.html#ebur128)
+true-peak support. Use the same input and output folders as above.
 
 The bundled JavaScript runtime, [Deno](https://deno.com/), is not available
 for Windows on ARM or Alpine Linux. Use Docker on those systems.

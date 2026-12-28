@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import threading
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -7,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from usdb_downloader import media_pair
+from usdb_downloader import media_pair, replaygain
 from usdb_downloader.app import App
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -31,9 +33,19 @@ class SongRun:
         self.text_path = self.base.with_suffix(".txt")
         self.cover_path = self.base.with_suffix(".jpg")
         self.console = MagicMock()
-        self.console.print_song_step_spinner.return_value = nullcontext()
+        self.console.print_song_step_spinner.return_value = nullcontext(
+            self.console.print_song_step
+        )
 
         self.extension = "mp3"
+
+        def unchanged(
+            path: Path, directory: Path, *, on_analyze: object
+        ) -> tuple[Path, None]:
+            return path, None
+
+        self.stage = MagicMock(side_effect=unchanged)
+        monkeypatch.setattr(replaygain, "stage", self.stage)
 
         async def audio(
             video_id: str,
@@ -215,6 +227,86 @@ async def test_reuses_media_when_only_lyrics_change(song_run: SongRun) -> None:
     assert song_run.audio_path.read_bytes() == b"audio-dQw4w9WgXcQ"
     assert song_run.video_path.read_bytes() == b"video-dQw4w9WgXcQ"
     assert ": 0 1 1 Updated" in song_run.text_path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_audio_is_tagged_while_video_is_still_running(song_run: SongRun) -> None:
+    tagged = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def stage(audio: Path, directory: Path, **kwargs: object) -> tuple[Path, str]:
+        loop.call_soon_threadsafe(tagged.set)
+        return audio, "-3.00 dB"
+
+    async def video(output_path: Path, **kwargs: object) -> None:
+        await asyncio.wait_for(tagged.wait(), timeout=3)
+        assert not song_run.audio_path.exists()
+        output_path.with_suffix(".mp4").write_bytes(b"video")
+
+    song_run.video.side_effect = video
+    song_run.stage.side_effect = stage
+    await song_run.run()
+    assert song_run.audio_path.is_file()
+    song_run.stage.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["tagging", "record", "audio", "cancel"])
+async def test_failed_tag_update_keeps_verified_pair(
+    song_run: SongRun, monkeypatch: MonkeyPatch, failure: str
+) -> None:
+    await song_run.run()
+    before = {p.name: p.read_bytes() for p in song_run.directory.iterdir()}
+    song_run.write_song(lyric="Updated")
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def stage(audio: Path, directory: Path, *, on_analyze: object) -> tuple[Path, str]:
+        staged = directory / audio.name
+        staged.write_bytes(b"partial edit")
+        if failure == "tagging":
+            raise replaygain.ReplayGainError
+        if failure == "cancel":
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=5)
+        return staged, "-4.20 dB"
+
+    song_run.stage.side_effect = stage
+    replace = Path.replace
+
+    def fail_replace(source: Path, target: Path) -> Path:
+        if target == failed_target and not source.parent.name.startswith(".previous-"):
+            raise OSError("Simulated publication failure")
+        return replace(source, target)
+
+    if failure in ("record", "audio"):
+        failed_target = (
+            song_run.audio_path
+            if failure == "audio"
+            else song_run.directory / ".usdb-media.sha256"
+        )
+        monkeypatch.setattr(Path, "replace", fail_replace)
+    if failure == "cancel":
+        task = asyncio.create_task(song_run.run())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        await song_run.run()
+        song_run.console.print_song_error.assert_called_once()
+    assert {p.name: p.read_bytes() for p in song_run.directory.iterdir()} == before
+    assert song_run.extract.await_count == 1
+    assert all(
+        "ReplayGain tags written" not in step.args[0]
+        for step in song_run.console.print_song_step.call_args_list
+    )
 
 
 @pytest.mark.asyncio
