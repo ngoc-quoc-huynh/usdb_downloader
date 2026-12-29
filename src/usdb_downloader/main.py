@@ -14,8 +14,6 @@ from usdb_downloader.console import Console, safe_text
 
 logger = logging.getLogger(__name__)
 
-_INPUT_DIR: Final[Path] = Path(os.getenv("INPUT_DIR", "./songs/input"))
-_OUTPUT_DIR: Final[Path] = Path(os.getenv("OUTPUT_DIR", "./songs/output"))
 _app_version: Final[str] = version("usdb-downloader")
 
 
@@ -37,17 +35,38 @@ def _setup_logging(verbose: bool) -> None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="USDB Downloader CLI")
+    parser = argparse.ArgumentParser(
+        description="Download USDB songs by default. Use -o . for the current folder."
+    )
+    parser.add_argument(
+        "-i",
+        "--input-dir",
+        default=os.getenv("INPUT_DIR", "./songs/input"),
+        metavar="DIR",
+        help="USDB text files (INPUT_DIR or ./songs/input)",
+    )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        default=os.getenv("OUTPUT_DIR", "./songs/output"),
+        metavar="DIR",
+        help="Song library (OUTPUT_DIR or ./songs/output)",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--check",
         action="store_true",
-        help="Check local songs under OUTPUT_DIR without changing files or downloading",
+        help="Check songs offline without changing files",
+    )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="With --check, fully decode audio and video (slower)",
     )
     modes.add_argument(
         "--normalize-only",
         action="store_true",
-        help="Add missing ReplayGain tags to existing songs under OUTPUT_DIR offline",
+        help="Add or repair ReplayGain tags offline",
     )
     parser.add_argument(
         "-v",
@@ -62,7 +81,16 @@ def _parse_args() -> argparse.Namespace:
         help="Show version information",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.deep and not args.check:
+        parser.error("--deep requires --check")
+    if not args.output_dir:
+        parser.error("Empty output directory. Use '.' for the current directory.")
+    if not (args.check or args.normalize_only) and not args.input_dir:
+        parser.error("Empty input directory. Use '.' for the current directory.")
+    args.output_dir = Path(args.output_dir)
+    args.input_dir = Path(args.input_dir)
+    return args
 
 
 def main() -> None:
@@ -74,17 +102,22 @@ def main() -> None:
     try:
         if local:
             raise SystemExit(
-                library.run(_OUTPUT_DIR, console, normalize=args.normalize_only)
+                library.run(
+                    args.output_dir,
+                    console,
+                    normalize=args.normalize_only,
+                    deep=args.deep,
+                )
             )
         console.print_header(
-            input_dir=_INPUT_DIR,
-            output_dir=_OUTPUT_DIR,
+            input_dir=args.input_dir,
+            output_dir=args.output_dir,
             app_version=_app_version,
         )
         asyncio.run(
             App(
-                input_dir=_INPUT_DIR,
-                output_dir=_OUTPUT_DIR,
+                input_dir=args.input_dir,
+                output_dir=args.output_dir,
                 console=console,
             ).run()
         )

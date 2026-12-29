@@ -13,6 +13,17 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def _run_offline(*args: str) -> None:
+    with (
+        patch.object(main, "_setup_logging"),
+        patch.object(sys, "argv", ["usdb-downloader", *args]),
+        patch.object(main, "App", side_effect=AssertionError("Downloader started")),
+        pytest.raises(SystemExit) as result,
+    ):
+        main.main()
+    assert result.value.code == 0
+
+
 def _tone(path: Path) -> None:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("FFmpeg and ffprobe required")
@@ -34,8 +45,9 @@ def _tone(path: Path) -> None:
 
 
 def test_check_reads_local_headers_without_writes_or_downloads(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "ignored"))
     song = tmp_path / "Artist" / "Track"
     song.mkdir(parents=True)
     _tone(song / "new.m4a")
@@ -47,16 +59,8 @@ def test_check_reads_local_headers_without_writes_or_downloads(
     )
     (song / "notes.txt").write_text("Notes")
     before = {p: p.stat().st_mtime_ns for p in song.iterdir()}
-    with (
-        patch.object(main, "_OUTPUT_DIR", tmp_path),
-        patch.object(main, "_setup_logging"),
-        patch.object(sys, "argv", ["usdb-downloader", "--check"]),
-        patch.object(main, "App", side_effect=AssertionError("Downloader started")),
-        pytest.raises(SystemExit) as result,
-    ):
-        main.main()
+    _run_offline("--check", "--output-dir", str(tmp_path))
     output = capsys.readouterr().out
-    assert result.value.code == 0, output
     assert "Passed: 1  ·  Warnings: 1  ·  Failed: 0" in output
     assert "ReplayGain" in output and "cover" in output
     assert before == {p: p.stat().st_mtime_ns for p in song.iterdir()}
@@ -87,6 +91,101 @@ def test_empty_and_broken_libraries_fail(
     with patch.object(library, "_probe", return_value=False):
         assert library.run(tmp_path, Console(True)) == 1
     assert "Unreadable or unsupported audio" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", [{}, {"deep": True}, {"normalize": True}])
+def test_missing_ffmpeg_is_reported_once(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: dict[str, bool],
+) -> None:
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.txt").write_text(f"#MP3:{name}.mp3")
+        (tmp_path / f"{name}.mp3").write_bytes(b"audio")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert library.run(tmp_path, Console(True), **mode) == 1
+    assert capsys.readouterr().out.count("not installed") == 1
+
+
+@pytest.mark.parametrize("name", ["video.flv", "video.wmv"])
+def test_older_video_formats_are_supported(tmp_path: Path, name: str) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required")
+    video = tmp_path / name
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=1", str(video)],
+        check=True,
+        timeout=15,
+    )
+    assert library._probe(video, "V:0")
+    assert library._decode(video, "V:0")
+
+
+def test_deep_check_catches_damaged_aac_frames(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    audio = tmp_path / "song.m4a"
+    _tone(audio)
+    data = bytearray(audio.read_bytes())
+    offset = data.index(b"mdat") + 4096
+    data[offset : offset + 512] = b"\xff" * 512
+    audio.write_bytes(data)
+    (tmp_path / "song.txt").write_text("#MP3:song.m4a")
+    assert library.run(tmp_path, Console(True)) == 0
+    assert library.run(tmp_path, Console(True), deep=True) == 1
+    assert "Unreadable or unsupported audio" in capsys.readouterr().out
+    assert audio.read_bytes() == data
+
+
+def test_deep_check_reports_shared_timeout_without_retrying(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "shared.mp3").write_bytes(b"audio")
+    for chart in ("solo", "duet"):
+        (tmp_path / f"{chart}.txt").write_text("#MP3:shared.mp3\n")
+    with patch.object(
+        library, "_decode", side_effect=subprocess.TimeoutExpired("ffmpeg", 600)
+    ) as decode:
+        assert library.run(tmp_path, Console(True), deep=True) == 1
+        decode.assert_called_once_with(tmp_path / "shared.mp3", "a:0")
+    output = capsys.readouterr().out
+    assert output.count("Timed out checking audio") == 2
+    assert "Failed: 2" in output
+
+
+def test_deep_check_decodes_each_shared_stream_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _tone(tmp_path / "song.m4a")
+    _tone(tmp_path / "backing.mp3")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:duration=1",
+            "-c:v",
+            "mpeg4",
+            str(tmp_path / "video.mp4"),
+        ],
+        check=True,
+        timeout=15,
+    )
+    for chart in ("solo", "duet"):
+        (tmp_path / f"{chart}.txt").write_text(
+            "#MP3:song.m4a\n#INSTRUMENTAL:backing.mp3\n#VIDEO:video.mp4"
+        )
+    before = {p: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+    with patch.object(library, "_decode", wraps=library._decode) as decode:
+        _run_offline("--check", "--deep", "-o", str(tmp_path))
+        assert decode.call_count == 3
+    output = capsys.readouterr().out
+    assert "Unreadable" not in output and "Could not inspect" not in output
+    assert before == {p: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Colons are reserved on Windows")
@@ -149,16 +248,19 @@ def test_optional_media_problems_warn_without_failing_the_song(
 def test_offline_tagging_reuses_shared_track_and_never_creates_a_cache(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "ignored"))
     audio = tmp_path / "shared.mp3"
     _tone(audio)
     for name in ("Duet", "Solo"):
         (tmp_path / f"{name}.txt").write_text("#MP3:shared.mp3\n")
     with patch.object(replaygain, "_measure", wraps=replaygain._measure) as measure:
-        assert library.run(tmp_path, Console(True), normalize=True) == 0
+        _run_offline("--normalize-only", "-o", ".")
         assert replaygain.has_tags(audio)
         tagged = audio.read_bytes()
-        assert library.run(tmp_path, Console(True), normalize=True) == 0
+        _run_offline("--normalize-only", "-o", ".")
         assert audio.read_bytes() == tagged
         measure.assert_called_once()
     assert capsys.readouterr().out.count("Passed: 1") == 2

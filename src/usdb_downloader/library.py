@@ -1,7 +1,9 @@
 """Local library operations on finished UltraStar songs."""
 
 import os
+import shutil
 import subprocess
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -10,7 +12,17 @@ from usdb_downloader import media_pair, replaygain
 from usdb_downloader.parser import Parser
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from usdb_downloader.console import Console
+
+# Exclude playlists and network protocols from both kinds of check.
+_LOCAL_INPUT = [
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "mov,mp3,ogg,flac,wav,matroska,avi,flv,asf,mpeg,mpegts",
+]
 
 
 def _media(directory: Path, name: str, kind: str) -> Path:
@@ -29,16 +41,12 @@ def _media(directory: Path, name: str, kind: str) -> Path:
 
 
 def _probe(path: Path, stream: str) -> bool:
-    # Restrict demuxers to local media. Never follow playlists or remote URLs.
     result = subprocess.run(
         [
             "ffprobe",
             "-v",
             "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            "mov,mp3,ogg,flac,wav,matroska,avi,mpeg,mpegts",
+            *_LOCAL_INPUT,
             "-select_streams",
             stream,
             "-show_entries",
@@ -54,9 +62,36 @@ def _probe(path: Path, stream: str) -> bool:
     return result.returncode == 0 and result.stdout.strip() not in (b"", b"unknown")
 
 
-def _check_audio(audio: Path, kind: str = "audio") -> list[str]:
-    if not _probe(audio, "a:0"):
-        raise ValueError(f"Unreadable or unsupported {kind}")
+def _decode(path: Path, stream: str) -> bool:
+    result = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-abort_on",
+            "empty_output",
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
+            *_LOCAL_INPUT,
+            "-i",
+            str(path.absolute()),
+            "-map",
+            f"0:{stream}",
+            "-f",
+            "null",
+            "-",
+        ],
+        stderr=subprocess.DEVNULL,
+        timeout=600,
+    )
+    return result.returncode == 0
+
+
+def _tag_warnings(audio: Path) -> list[str]:
     warnings: list[str] = []
     if audio.suffix.lower() not in (".mp3", ".m4a"):
         warnings.append("ReplayGain unchecked for this format")
@@ -69,18 +104,28 @@ def _check_audio(audio: Path, kind: str = "audio") -> list[str]:
     return warnings
 
 
-def _check(audio: Path, headers: dict[str, str]) -> list[str]:
-    warnings = _check_audio(audio)
+def _check(
+    audio: Path, headers: dict[str, str], inspect: Callable[[Path, str], bool | None]
+) -> list[str]:
+    def check_track(path: Path, kind: str) -> list[str]:
+        readable = inspect(path, "V:0" if kind == "video" else "a:0")
+        if readable is None:
+            raise ValueError(f"Timed out checking {kind}")
+        if not readable:
+            raise ValueError(f"Unreadable or unsupported {kind}")
+        return [] if kind == "video" else _tag_warnings(path)
+
+    warnings = check_track(audio, "audio")
     for kind in ("instrumental", "video", "cover"):
         if name := headers.get(kind.upper()):
             try:
                 path = _media(audio.parent, name, kind)
                 if kind == "instrumental" and path != audio:
                     warnings.extend(
-                        f"Instrumental: {issue}" for issue in _check_audio(path, kind)
+                        f"Instrumental: {issue}" for issue in check_track(path, kind)
                     )
-                elif kind == "video" and not _probe(path, "V:0"):
-                    warnings.append("Unreadable or unsupported video")
+                elif kind == "video":
+                    check_track(path, kind)
             except ValueError as error:
                 warnings.append(str(error))
             except OSError, subprocess.TimeoutExpired:
@@ -115,11 +160,26 @@ def _normalize(audio: Path, main_audio: Path) -> str | None:
     return gain
 
 
-def run(root: Path, console: Console, *, normalize: bool = False) -> int:
+def run(
+    root: Path, console: Console, *, normalize: bool = False, deep: bool = False
+) -> int:
     if not root.is_dir() or root.is_symlink() or root.is_junction():
         console.print_failure("Missing or unsafe output directory")
         return 1
+    program = "ffmpeg" if deep or normalize else "ffprobe"
+    if not shutil.which(program):
+        console.print_failure(f"{program} not installed")
+        return 1
     passed = warnings = failed = 0
+
+    def decode(path: Path, stream: str) -> bool | None:
+        label = path.relative_to(root)
+        with console.print_song_step_spinner(f"Decoding {label}"):
+            try:
+                return _decode(path, stream)
+            except subprocess.TimeoutExpired:
+                # Cache timeouts too, so another chart won't retry a long decode.
+                return None
 
     def inaccessible(error: OSError) -> None:
         nonlocal failed
@@ -154,6 +214,8 @@ def run(root: Path, console: Console, *, normalize: bool = False) -> int:
         console.library_issue(label, reason)
 
     for directory, dirs, files in root.walk(on_error=inaccessible):
+        # Duets and alternate charts often share media in the same folder.
+        inspect = cache(decode) if deep else _probe
         seen: set[Path] = set()
         first_use: dict[tuple[int, int], str] = {}
         dirs[:] = [
@@ -179,7 +241,7 @@ def run(root: Path, console: Console, *, normalize: bool = False) -> int:
                         track = _media(directory, backing, "instrumental")
                         normalize_track(track, audio, f"{label} (instrumental)")
                     continue
-                issues = _check(audio, headers)
+                issues = _check(audio, headers, inspect)
                 info = audio.stat()
                 first = first_use.setdefault((info.st_dev, info.st_ino), name)
                 if first != name:
@@ -188,13 +250,9 @@ def run(root: Path, console: Console, *, normalize: bool = False) -> int:
                 reason = "Song header is not UTF-8"
             except ValueError as error:
                 reason = str(error)
-            except FileNotFoundError as error:
-                reason = (
-                    "ffprobe not installed"
-                    if error.filename == "ffprobe"
-                    else "File disappeared"
-                )
-            except OSError, subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired:
+                reason = "Timed out checking audio"
+            except OSError:
                 reason = "Could not read song or inspect media"
             else:
                 if issues:

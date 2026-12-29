@@ -91,7 +91,7 @@ Missing or mismatched cache records still trigger a fresh download.
 ## Check a library before karaoke
 
 Run `uv run usdb-downloader --check` to inspect finished song folders
-under `OUTPUT_DIR` offline. To check a library read-only with Docker:
+under the output directory offline. To check a library read-only with Docker:
 
 ```sh
 docker compose run --rm --build -v "$PWD/songs/output:/app/output:ro" usdb-downloader --check
@@ -102,8 +102,13 @@ audio, instrumental tracks and video in the same folder. It warns about
 missing covers, instrumental or video issues, and missing ReplayGain
 tags. Only MP3 and M4A tags are checked. Hidden subfolders and directory
 symlinks are skipped. Exit status 1 means a failed check or no songs.
-Warnings alone return 0. This quick check cannot verify every packet,
-lyric timing or playback in UltraStar Deluxe.
+Warnings alone return 0.
+
+For a slower, read-only scan, add `--deep` to `--check`. FFmpeg decodes
+the main audio, instrumental and video streams one at a time without
+saving media. It stops on a decoding error or after ten minutes per
+stream. This can catch damaged frames that a quick check misses. Neither
+check verifies lyric timing or playback in UltraStar Deluxe.
 
 The downloader warns when two inputs share a YouTube ID. `--check`
 also flags songs referencing the same audio filename in one folder.
@@ -113,7 +118,7 @@ These warnings are advisory. Duets and other variants still work.
 
 After reviewing `--check`, run `uv run usdb-downloader --normalize-only`
 or `docker compose run --rm --build usdb-downloader --normalize-only`.
-This tags MP3 and M4A files under `OUTPUT_DIR`, including separate
+This tags MP3 and M4A files in the output directory, including separate
 `#INSTRUMENTAL` tracks. It needs no USDB inputs, YouTube IDs or downloads.
 Shared tracks are processed once. The command keeps existing valid
 tags, lyrics, artwork and videos. If M4A tags appear before the first
@@ -136,4 +141,19 @@ for Windows on ARM or Alpine Linux. Use Docker on those systems.
 uv run usdb-downloader
 ```
 
-Set `INPUT_DIR` and `OUTPUT_DIR` to use different folders for local runs.
+Use `-i` / `--input-dir` for USDB text files and `-o` / `--output-dir` for
+the song library. Each flag overrides its environment variable (`INPUT_DIR`
+or `OUTPUT_DIR`). The defaults are `./songs/input` and `./songs/output`.
+
+```sh
+uv run usdb-downloader -i "./USDB files" -o "./Karaoke"
+```
+
+To run from any folder, install once with `uv tool install .` from the
+project root. Then open your song library and use `-o .` to include the
+current folder and its subfolders. Offline commands ignore the input folder.
+
+```sh
+usdb-downloader --check -o .
+usdb-downloader --normalize-only -o .
+```
