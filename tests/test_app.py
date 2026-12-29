@@ -10,6 +10,7 @@ import pytest
 
 from usdb_downloader import replaygain
 from usdb_downloader.app import App
+from usdb_downloader.console import Console
 from usdb_downloader.parser import File
 from usdb_downloader.youtube_downloader import YoutubeDownloaderException
 
@@ -109,6 +110,25 @@ def sample_file() -> File:
             ": 3 4 5 Song",
         ],
     )
+
+
+@pytest.mark.asyncio
+async def test_verbose_download_logs_replaygain_failure(
+    app: App,
+    sample_file: File,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_songs(app, [sample_file])
+    app._console = Console(enabled=False)
+    app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
+    app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
+    monkeypatch.setattr(
+        replaygain, "stage", MagicMock(side_effect=replaygain.ReplayGainError)
+    )
+    await app.run()
+    assert sample_file.name in caplog.text
+    assert "Could not measure or tag audio for ReplayGain" in caplog.text
 
 
 @pytest.mark.asyncio

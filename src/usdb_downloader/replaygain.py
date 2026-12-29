@@ -6,9 +6,11 @@ import subprocess
 from typing import TYPE_CHECKING, Any
 
 from mutagen import MutagenError
-from mutagen.id3 import ID3, TXXX, ID3NoHeaderError
-from mutagen.mp4 import MP4, MP4FreeForm
+from mutagen.id3 import TXXX
+from mutagen.mp4 import MP4FreeForm
 from mutagen.mp4._atom import AtomError, Atoms
+
+from usdb_downloader import audio_tags
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,17 +69,33 @@ def _measure(audio: Path) -> tuple[str, str]:
     return f"{gain:.2f} dB", f"{10 ** (peak / 20):.8f}"
 
 
-def _read_tags(audio: Path) -> tuple[Any, str]:
-    if audio.suffix.lower() == ".m4a":
-        mp4 = MP4(audio)
-        if mp4.tags is None:
-            mp4.add_tags()
-        return mp4.tags, _ITUNES
-    try:
-        tags = ID3(audio, translate=False)
-    except ID3NoHeaderError:
-        tags = ID3()
-    return tags, "TXXX:"
+def _visible(atoms: Any) -> bool:
+    # FFmpeg ignores free-form MP4 tags until it has encountered a track.
+    return atoms is None or (
+        b"moov.udta" in atoms
+        and atoms[b"moov.udta"].offset > atoms[b"moov.trak"].offset
+    )
+
+
+def _move_metadata_after_track(staged: Path) -> None:
+    # Mutagen inserts a new udta at the start of moov. Rotate these sibling
+    # boxes without changing moov's size or moving any audio data.
+    with staged.open("r+b") as stream:
+        atoms: Any = Atoms(stream)
+        if _visible(atoms):
+            return
+        udta = atoms[b"moov.udta"]
+        track = atoms[b"moov.trak"]
+        length = track.offset + track.length - udta.offset
+        if length > 2 * audio_tags.MAX_TAG_BYTES:
+            raise ReplayGainError
+        stream.seek(udta.offset)
+        boxes = memoryview(stream.read(length))
+        if len(boxes) != length:
+            raise ReplayGainError
+        stream.seek(udta.offset)
+        stream.write(boxes[udta.length :])
+        stream.write(boxes[: udta.length])
 
 
 def _track_keys(tags: Any, prefix: str) -> list[str]:
@@ -90,42 +108,48 @@ def _track_keys(tags: Any, prefix: str) -> list[str]:
 
 def has_tags(audio: Path) -> bool:
     try:
-        tags, prefix = _read_tags(audio)
-        return _valid(tags, _track_keys(tags, prefix), prefix)
+        tags, atoms = audio_tags.read(audio)
+        prefix = _ITUNES if atoms is not None else "TXXX:"
+        keys = _track_keys(tags, prefix)
+        return _visible(atoms) and _valid_gain(tags, keys, prefix) is not None
     except (MutagenError, ValueError) as error:
         raise ReplayGainError from error
 
 
-def _valid(tags: Any, keys: list[str], prefix: str) -> bool:
+def _valid_gain(tags: Any, keys: list[str], prefix: str) -> str | None:
     if len(keys) != 2:
-        return False
+        return None
     values: dict[str, str] = {}
     for key in keys:
         items = tags[key] if prefix == _ITUNES else tags[key].text
         if len(items) != 1:
-            return False
+            return None
         value = items[0]
         if isinstance(value, bytes):
             value = value.decode("ascii", errors="replace")
         values[key[len(prefix) :].lower()] = value
     gain = values.get(_GAIN, "")
     peak = values.get(_PEAK, "")
-    return (
+    if (
         re.fullmatch(r"[+-]?[0-9]{1,2}(?:\.[0-9]+)?(?: [dD][bB])?", gain) is not None
         and re.fullmatch(r"[0-9]{1,2}(?:\.[0-9]+)?", peak) is not None
         and float(peak) > 0
-    )
+    ):
+        return gain
+    return None
 
 
 def _no_padding(_: object) -> int:
     return 0
 
 
-def _check_fragment_offsets(audio: Path) -> None:
+def _check_fragment_offsets(audio: Path, atoms: Any) -> None:
+    # The mfra seek index contains absolute offsets even with relative tfhd.
+    if b"mfra" in atoms:
+        raise ReplayGainError
     # Mutagen adjusts absolute data offsets in the first movie fragment only.
     # Growing the tags would leave later fragments pointing at the wrong bytes.
     with audio.open("rb") as stream:
-        atoms: Any = Atoms(stream)
         fragments = (atom for atom in atoms.atoms if atom.name == b"moof")
         next(fragments, None)
         for fragment in fragments:
@@ -157,16 +181,22 @@ def stage(
     ):
         raise ReplayGainError
     try:
-        tags, prefix = _read_tags(audio)
+        tags, atoms = audio_tags.read(audio)
+        prefix = _ITUNES if atoms is not None else "TXXX:"
         keys = _track_keys(tags, prefix)
-        if _valid(tags, keys, prefix):
-            return audio, None
-        if prefix == _ITUNES:
-            _check_fragment_offsets(audio)
+        staged = directory / audio.name
+        if existing := _valid_gain(tags, keys, prefix):
+            if _visible(atoms):
+                return audio, None
+            if staged != audio:
+                shutil.copy(audio, staged)
+            _move_metadata_after_track(staged)
+            return staged, existing
+        if atoms is not None:
+            _check_fragment_offsets(audio, atoms)
         if on_analyze:
             on_analyze()
         gain, peak = _measure(audio)
-        staged = directory / audio.name
         if staged != audio:
             shutil.copy(audio, staged)
         for key in keys:
@@ -176,6 +206,8 @@ def stage(
             for name, value in values:
                 tags[prefix + name] = [MP4FreeForm(value.encode("ascii"))]
             tags.save(staged, padding=_no_padding)
+            if not _visible(atoms):
+                _move_metadata_after_track(staged)
         else:
             for name, value in values:
                 tags.add(TXXX(encoding=0, desc=name, text=value))

@@ -40,12 +40,11 @@ class Parser:
             data = stream.read(65537)
         for line in data.splitlines():
             line = line.removeprefix(b"\xef\xbb\xbf").strip()
-            if not line:
-                continue
             if not line.startswith(b"#"):
                 break
             key, _, value = line[1:].decode("utf-8").partition(":")
-            headers[key.strip().upper()] = value.strip()
+            if value.strip():
+                headers[key.strip().upper()] = value.strip()
         else:
             if len(data) > 65536:
                 raise ValueError("Song header too large")
@@ -159,15 +158,15 @@ class Parser:
         with path.open("r", encoding="utf-8") as src:
             for raw_line in src:
                 line = raw_line.lstrip()
-                if line.startswith("#VIDEO:"):
-                    video_id = self._extract_video_id(line)
-                    continue
-                if video_only or not line or line.startswith(("#MP3", "#COVER")):
-                    continue
                 if line.startswith("#"):
                     key, _, value = line[1:].partition(":")
-                    headers[key.strip()] = value.strip()
-                else:
+                    key = key.strip()
+                    field = key.upper()
+                    if field == "VIDEO":
+                        video_id = self._extract_video_id(line)
+                    elif not video_only and field not in ("MP3", "COVER"):
+                        headers["AUDIO" if field == "AUDIO" else key] = value.strip()
+                elif not video_only and line:
                     lyrics.append(line.rstrip("\n"))
 
         if video_id is None:

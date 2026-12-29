@@ -89,6 +89,43 @@ def test_empty_and_broken_libraries_fail(
     assert "Unreadable or unsupported audio" in capsys.readouterr().out
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Colons are reserved on Windows")
+def test_offline_commands_accept_colons_in_local_filenames(tmp_path: Path) -> None:
+    audio = tmp_path / "Artist - Title: Live.mp3"
+    _tone(audio)
+    audio.with_suffix(".txt").write_text(f"#MP3:{audio.name}\n")
+    assert library.run(tmp_path, Console(True), normalize=True) == 0
+    assert replaygain.has_tags(audio)
+    assert library.run(tmp_path, Console(True)) == 0
+
+
+def test_instrumental_is_checked_and_tagged_once_beside_cached_main_track(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / "Album"
+    folder.mkdir()
+    main_audio = tmp_path / "song.m4a"
+    _tone(main_audio)
+    replaygain.stage(main_audio, tmp_path)
+    main_audio.with_suffix(".mp4").write_bytes(b"video")
+    headers = "#MP3:song.m4a\n#INSTRUMENTAL:backing.mp3\n"
+    main_audio.with_suffix(".txt").write_text(headers)
+    media_pair.publish(main_audio.with_suffix(""), main_audio, folder, b"settings")
+    backing = folder / "backing.mp3"
+    _tone(backing)
+    assert library.run(folder, Console(True)) == 0
+    output = capsys.readouterr().out
+    assert "instrumental" in output.lower() and "ReplayGain" in output
+    (folder / "duet.txt").write_text(headers)
+    before = {p: p.read_bytes() for p in folder.iterdir() if p != backing}
+    with patch.object(replaygain, "_measure", wraps=replaygain._measure) as measure:
+        assert library.run(folder, Console(True), normalize=True) == 0
+        assert replaygain.has_tags(backing)
+        assert library.run(folder, Console(True), normalize=True) == 0
+        measure.assert_called_once_with(backing)
+    assert all(p.read_bytes() == data for p, data in before.items())
+
+
 def test_optional_media_problems_warn_without_failing_the_song(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

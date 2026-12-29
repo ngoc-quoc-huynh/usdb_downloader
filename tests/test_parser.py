@@ -34,6 +34,25 @@ def test_iter_files_yields_nothing(parser: Parser) -> None:
     assert list(parser.iter_files()) == []
 
 
+def test_local_audio_ignores_empty_and_out_of_header_fields(tmp_path: Path) -> None:
+    song = tmp_path / "song.txt"
+    song.write_text("#VERSION:1.0.0\n#MP3:main.mp3\n#AUDIO: \n\n#AUDIO:other.mp3\n")
+    headers = Parser.local_headers(song)
+    assert headers is not None
+    assert Parser.local_audio(headers) == "main.mp3"
+
+
+def test_mixed_case_audio_points_to_saved_track(
+    parser: Parser, input_path: Path, output_path: Path
+) -> None:
+    source = input_path / "song.txt"
+    source.write_text("#VERSION:1.0.0\n#audio:old.mp3\n#VIDEO:v=dQw4w9WgXcQ\n")
+    parser.write_file(parser.read_song(source), audio=input_path / "song.m4a")
+    headers = Parser.local_headers(output_path / "song" / "song.txt")
+    assert headers is not None
+    assert headers["AUDIO"] == headers["MP3"] == "song.m4a"
+
+
 def test_iter_files_yields_single_file(parser: Parser, input_path: Path) -> None:
     test_file_path = input_path / "Test - My Song.txt"
     _create_test_file(

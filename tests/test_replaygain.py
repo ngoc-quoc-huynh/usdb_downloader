@@ -12,7 +12,7 @@ from mutagen.id3 import ID3, TXXX
 from mutagen.mp4 import MP4, MP4FreeForm
 from rich.console import Console as RichConsole
 
-from usdb_downloader import media_pair, replaygain
+from usdb_downloader import audio_tags, media_pair, replaygain
 from usdb_downloader.app import App
 from usdb_downloader.console import Console
 from usdb_downloader.youtube_downloader import YoutubeDownloader
@@ -91,17 +91,24 @@ def _probe(path: Path) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-@pytest.mark.parametrize("relative", [False, True])
-def test_fragmented_m4a_offsets(tmp_path: Path, relative: bool) -> None:
+@pytest.mark.parametrize(
+    ("flags", "safe"),
+    [
+        ("+skip_trailer", False),
+        ("+default_base_moof", False),
+        ("+default_base_moof+skip_trailer", True),
+    ],
+)
+def test_fragmented_m4a_offsets(tmp_path: Path, flags: str, safe: bool) -> None:
     audio = tmp_path / "fragmented.m4a"
-    flags = "+empty_moov+frag_every_frame"
-    if relative:
-        flags += "+default_base_moof"
-    _encode(audio, "0.1*sin(2*PI*440*t)", movflags=flags)
+    _encode(
+        audio, "0.1*sin(2*PI*440*t)", movflags="+empty_moov+frag_every_frame" + flags
+    )
     original = audio.read_bytes()
     assert original.count(b"moof") > 1
+    assert (b"tfra" in original) == ("skip_trailer" not in flags)
     before = _probe(audio)
-    if relative:
+    if safe:
         replaygain.stage(audio, tmp_path)
         assert "replaygain_track_gain" in _probe(audio)["format"]["tags"]
     else:
@@ -109,6 +116,43 @@ def test_fragmented_m4a_offsets(tmp_path: Path, relative: bool) -> None:
             replaygain.stage(audio, tmp_path)
         assert audio.read_bytes() == original
     assert _probe(audio)["packets"] == before["packets"]
+
+
+@pytest.mark.parametrize("previously_tagged", [False, True])
+def test_m4a_without_original_metadata_is_visible_to_ffmpeg(
+    tmp_path: Path, previously_tagged: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    audio = tmp_path / "bare.m4a"
+    _encode(audio, "0.1*sin(2*PI*440*t)")
+    # Replace the metadata box with equal-sized padding, keeping all offsets.
+    data = audio.read_bytes()
+    assert data.count(b"udta") == 1
+    audio.write_bytes(data.replace(b"udta", b"free", 1))
+    if previously_tagged:
+        # Mutagen creates the first udta ahead of trak, invisible to FFmpeg.
+        mp4: Any = MP4(audio)
+        mp4.add_tags()
+        mp4["----:com.apple.iTunes:replaygain_track_gain"] = [MP4FreeForm(b"-3.50 dB")]
+        mp4["----:com.apple.iTunes:replaygain_track_peak"] = [MP4FreeForm(b"0.90")]
+        mp4.save()
+        monkeypatch.setattr(
+            replaygain, "_measure", MagicMock(side_effect=AssertionError)
+        )
+    original = audio.read_bytes()
+    before = _probe(audio)
+    assert not replaygain.has_tags(audio)
+    directory = tmp_path / "stage"
+    directory.mkdir()
+    tagged, gain = replaygain.stage(audio, directory)
+    after = _probe(tagged)
+    assert audio.read_bytes() == original
+    assert after["packets"] == before["packets"]
+    assert gain == after["format"]["tags"]["replaygain_track_gain"]
+    assert float(after["format"]["tags"]["replaygain_track_peak"]) > 0
+    if previously_tagged:
+        assert gain == "-3.50 dB"
+    assert replaygain.has_tags(tagged)
+    assert replaygain.stage(tagged, tmp_path) == (tagged, None)
 
 
 def test_preserves_distinct_id3v1_footer(tmp_path: Path) -> None:
@@ -198,6 +242,22 @@ def test_peak_caps_gain_for_transient(tmp_path: Path, ext: str) -> None:
     measured = _playback_levels(audio, gain)
     assert float(measured["input_tp"]) <= 0
     assert float(measured["input_i"]) < -18
+
+
+@pytest.mark.parametrize("ext", [".m4a", ".mp3"])
+def test_oversized_metadata_rejected_before_loading_artwork(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ext: str
+) -> None:
+    audio = tmp_path / f"song{ext}"
+    _encode(audio, "0.1*sin(2*PI*440*t)")
+    original = audio.read_bytes()
+    # Exercise the limit with a small, real embedded picture.
+    monkeypatch.setattr(audio_tags, "MAX_TAG_BYTES", 64)
+    loader = "MP4Tags" if ext == ".m4a" else "ID3"
+    monkeypatch.setattr(audio_tags, loader, MagicMock(side_effect=AssertionError))
+    with pytest.raises(replaygain.ReplayGainError):
+        replaygain.stage(audio, tmp_path)
+    assert audio.read_bytes() == original
 
 
 @pytest.mark.parametrize("ext", [".m4a", ".mp3"])

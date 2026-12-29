@@ -106,7 +106,6 @@ class App:
                 except YoutubeDownloaderException as error:
                     fail(source, error.reason)
                 except replaygain.ReplayGainError:
-                    logger.error("Could not measure or tag audio for %s", source.stem)
                     fail(source, "Could not measure or tag audio for ReplayGain")
                 except OSError as error:
                     logger.error("Could not save song %s: %s", source.stem, error)

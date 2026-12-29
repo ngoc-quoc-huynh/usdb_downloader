@@ -77,9 +77,11 @@ ReplayGain tags with Mutagen (included with yt-dlp). Playback targets
 Analysis starts as soon as the audio is ready, even if the video is
 still encoding. The CLI shows this step and reports the gain in dB
 after saving, or tells you when it reuses existing ReplayGain tags.
-Tagging leaves the encoded audio and timing unchanged. If a fragmented
-M4A uses absolute offsets that cannot be updated safely, the downloader
-reports a failure and leaves existing files untouched.
+Tagging leaves the encoded audio and timing unchanged. The downloader
+rejects fragmented M4As with unsafe offsets or an `mfra` seek index
+before resizing tags. It also rejects ID3 and MP4 tag blocks larger
+than 8 MiB plus 64 KiB to bound memory used by embedded artwork.
+Existing files stay intact on failure.
 
 For existing downloads, rerun the same command with the original input
 files and output folders. Keep `.usdb-media.sha256` in place. Verified
@@ -95,9 +97,9 @@ under `OUTPUT_DIR` offline. To check a library read-only with Docker:
 docker compose run --rm --build -v "$PWD/songs/output:/app/output:ro" usdb-downloader --check
 ```
 
-The check reads UTF-8 song headers, follows same-folder filenames and
-uses ffprobe to look for audio and referenced video streams. It warns
-about missing referenced covers, video issues and missing ReplayGain
+The check reads UTF-8 song headers and uses ffprobe to inspect main
+audio, instrumental tracks and video in the same folder. It warns about
+missing covers, instrumental or video issues, and missing ReplayGain
 tags. Only MP3 and M4A tags are checked. Hidden subfolders and directory
 symlinks are skipped. Exit status 1 means a failed check or no songs.
 Warnings alone return 0. This quick check cannot verify every packet,
@@ -111,11 +113,14 @@ These warnings are advisory. Duets and other variants still work.
 
 After reviewing `--check`, run `uv run usdb-downloader --normalize-only`
 or `docker compose run --rm --build usdb-downloader --normalize-only`.
-This writes track tags to referenced MP3 and M4A files under `OUTPUT_DIR`.
-It needs no USDB inputs, YouTube IDs or downloads. Shared tracks are
-processed once. Existing valid tags, lyrics, artwork and videos are left
-alone. If a downloader cache is present, both media hashes must match
-before tagging. Only the audio hash changes. Imported songs need no cache.
+This tags MP3 and M4A files under `OUTPUT_DIR`, including separate
+`#INSTRUMENTAL` tracks. It needs no USDB inputs, YouTube IDs or downloads.
+Shared tracks are processed once. The command keeps existing valid
+tags, lyrics, artwork and videos. If M4A tags appear before the first
+track, it moves them after that track so FFmpeg can read them without
+another loudness scan. When a downloader cache is present, both media
+hashes must match before tagging. Only changes to the main audio update
+its hash. Imported songs need no cache.
 
 ## Run without Docker
 

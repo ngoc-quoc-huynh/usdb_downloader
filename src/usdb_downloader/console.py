@@ -287,6 +287,9 @@ class Console:
 
     def print_song_error(self, message: str) -> None:
         self._finish_song(success=False)
+        if not self._enabled:
+            logger.error("%s", safe_text(message))
+            return
         self._print(f"  └─ [red]✗ {escape(message)}[/red]\n")
 
     def print_summary(

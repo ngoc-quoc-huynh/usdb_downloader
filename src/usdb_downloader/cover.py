@@ -6,20 +6,19 @@ from pathlib import Path
 from typing import Any
 
 from mutagen import MutagenError
-from mutagen.id3 import ID3, PictureType
-from mutagen.mp4 import MP4
+from mutagen.id3 import PictureType
+
+from usdb_downloader import audio_tags
 
 _SUFFIXES = (".jpg", ".jpeg", ".png")
-_MAX_BYTES = 8 * 1024 * 1024
 
 
 def _embedded(audio: Path) -> bytes | None:
-    if audio.suffix.lower() == ".m4a":
-        tags: Any = MP4(audio).tags
-        pictures: list[bytes] = tags.get("covr", []) if tags else []
+    tags, atoms = audio_tags.read(audio)
+    if atoms is not None:
+        pictures: list[bytes] = tags.get("covr", [])
         return pictures[0] if len(pictures) == 1 else None
-    id3: Any = ID3(audio, translate=False)
-    frames: list[Any] = id3.getall("APIC")
+    frames: list[Any] = tags.getall("APIC")
     fronts = [frame for frame in frames if frame.type == PictureType.COVER_FRONT]
     if len(fronts) == 1:
         return fronts[0].data
@@ -29,7 +28,7 @@ def _embedded(audio: Path) -> bytes | None:
 
 
 def _image_suffix(data: bytes) -> str | None:
-    if len(data) > _MAX_BYTES:
+    if len(data) > audio_tags.MAX_IMAGE_BYTES:
         return None
     if data.startswith(b"\xff\xd8\xff"):
         suffix, codec = ".jpg", "mjpeg"
@@ -85,7 +84,7 @@ def find(source: Path, audio: Path, base: Path) -> tuple[Path | None, bytes | No
             continue
         try:
             with candidate.open("rb") as stream:
-                data = stream.read(_MAX_BYTES + 1)
+                data = stream.read(audio_tags.MAX_IMAGE_BYTES + 1)
             if ext := _image_suffix(data):
                 return Path(f"{base}{ext}"), data
         except OSError, subprocess.TimeoutExpired:
