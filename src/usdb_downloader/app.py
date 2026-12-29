@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from usdb_downloader import cover, media_pair, replaygain
+from usdb_downloader import cover, media_pair, replaygain, updates
 from usdb_downloader.parser import Parser, SongReadError
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
@@ -50,8 +50,9 @@ class App:
         self._console = console
         self._parser = Parser(input_dir=input_dir, output_dir=output_dir)
         self._youtube_downloader = YoutubeDownloader()
+        self._update_check: asyncio.Task[updates.Release | None] | None = None
 
-    async def run(self) -> None:
+    async def run(self) -> updates.Release | None:
         logger.info("Starting application")
 
         failures: list[tuple[str, str]] = []
@@ -90,7 +91,7 @@ class App:
 
         self._console.print_song_count(len(files))
         if not files and not failures and not skipped:
-            return
+            return None
 
         processed = 0
         with self._console.batch_progress():
@@ -123,6 +124,8 @@ class App:
             processed=processed, failures=failures, skipped=skipped
         )
         logger.info("Finished application")
+        check, self._update_check = self._update_check, None
+        return await check if check else None
 
     async def _prepare_song(self, source: Path) -> None:
         file = await asyncio.to_thread(self._parser.read_song, source)
@@ -182,6 +185,10 @@ class App:
     async def _download_and_tag(
         self, video_id: str, staged: Path
     ) -> tuple[Path, str | None]:
+        if self._update_check is None and self._console.interactive:
+            self._update_check = asyncio.create_task(
+                asyncio.to_thread(updates.available, self._output_dir)
+            )
         gain = None
         with self._console.download_progress(video_id) as on_progress:
 

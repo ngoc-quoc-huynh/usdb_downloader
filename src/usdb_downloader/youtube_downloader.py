@@ -17,6 +17,7 @@ from yt_dlp.utils import DownloadError, PostProcessingError, YoutubeDLError
 
 from usdb_downloader.encoding_progress import EncodingProgress
 from usdb_downloader.failure_reason import failure_reason
+from usdb_downloader.portable import RUNTIME, tool
 from usdb_downloader.silent_logger import SilentLogger
 
 if TYPE_CHECKING:
@@ -44,6 +45,14 @@ class YoutubeDownloaderException(Exception):
 
 class YoutubeDownloader:
     _DEFAULT_COMMON_OPTS: Final[Mapping[str, Any]] = {
+        **(
+            {
+                "ffmpeg_location": str(RUNTIME),
+                "js_runtimes": {"deno": {"path": tool("deno")}},
+            }
+            if RUNTIME
+            else {}
+        ),
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,

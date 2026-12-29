@@ -1,4 +1,4 @@
-.PHONY: check_style fix_style run run_in_docker test
+.PHONY: check_style fix_style run run_in_docker test portable
 
 
 _check_pyright:
@@ -27,3 +27,6 @@ run_in_docker:
 
 test:
 	uv run pytest -v --tb=long
+
+portable:
+	sh scripts/build_portable.sh

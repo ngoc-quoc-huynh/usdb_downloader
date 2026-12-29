@@ -1,0 +1,58 @@
+name: Portable Windows CLI
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && vars.WINDOWS_RELEASES != 'true') ||
+      (github.event_name == 'release' && !github.event.release.prerelease && vars.WINDOWS_RELEASES == 'true')
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        run: python -m pip install uv==0.14.0
+
+      - name: Build and test the Windows ZIP
+        shell: bash
+        run: sh scripts/build_portable.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-release
+          path: dist/usdb-downloader-windows-x64.zip
+          # gh run download extracts the outer archive in the release job.
+          archive: ${{ github.event_name == 'release' }}
+          compression-level: 0
+          if-no-files-found: error
+
+  attach:
+    if: github.event_name == 'release'
+    needs: windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Attach the tested ZIP to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name windows-release
+          gh release upload "$TAG" usdb-downloader-windows-x64.zip

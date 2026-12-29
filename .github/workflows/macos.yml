@@ -1,0 +1,35 @@
+name: Portable macOS CLI
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build and test the Apple Silicon archive
+        run: |
+          python3 -m venv "$RUNNER_TEMP/uv"
+          "$RUNNER_TEMP/uv/bin/python" -m pip install uv==0.14.0
+          export PATH="$RUNNER_TEMP/uv/bin:$PATH"
+          brew install ffmpeg
+          make portable
+
+      - name: Save the archive only in private repositories
+        if: github.event.repository.private
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/usdb-downloader-macos-arm64.tar.gz
+          archive: false
+          if-no-files-found: error

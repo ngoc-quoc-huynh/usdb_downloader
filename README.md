@@ -9,7 +9,79 @@ Turn [USDB](https://usdb.animux.de/) song files into karaoke folders for
 UltraStar Deluxe. The downloader fetches audio and video from YouTube and
 keeps the original lyrics and timing.
 
-## Start here
+## macOS (Apple Silicon)
+
+For private use on this Mac, install [uv](https://docs.astral.sh/uv/)
+and Homebrew FFmpeg, then run these commands from the project root.
+
+```sh
+brew install ffmpeg
+uv tool install . --python 3.15
+usdb-downloader --check -o "$HOME/Music/Karaoke"
+```
+
+To take the CLI to another Apple Silicon Mac, run `make portable`.
+Copy `dist/usdb-downloader-macos-arm64.tar.gz` to that Mac, then run
+these commands from the folder containing the archive.
+
+```sh
+mkdir USDB
+tar -xzf usdb-downloader-macos-arm64.tar.gz -C USDB
+./USDB/usdb-downloader --check -o "$HOME/Music/Karaoke"
+```
+
+Keep the executable and its `runtime-v…` folder together. The bundle includes
+Python, FFmpeg, FFprobe and Deno. PyInstaller signs it locally without an
+Apple Developer account. It is not notarized. macOS may block transferred
+copies. If that happens, build locally on the destination Mac.
+
+## Portable Windows CLI (x64)
+
+Download `usdb-downloader-windows-x64.zip` from
+[Releases](https://github.com/ngoc-quoc-huynh/usdb_downloader/releases)
+when available, or get the artifact from a successful **Portable Windows CLI**
+run in GitHub Actions. Extract the entire ZIP into a writable folder.
+Keep the EXE and its `runtime-v…` folder together. Python, FFmpeg, FFprobe
+and Deno are bundled.
+
+Open PowerShell in your song library. Set the path to the extracted EXE,
+then choose the command you need. `-o .` includes the current folder and
+its subfolders.
+
+```powershell
+$usdb = 'C:\Tools\USDB\usdb-downloader.exe'
+```
+
+| Task | PowerShell command |
+|---|---|
+| Download songs from USDB text files | `& $usdb -i 'C:\USDB' -o .` |
+| Check the library quickly | `& $usdb --check -o .` |
+| Check for decoding errors | `& $usdb --check --deep -o .` |
+| Write missing volume tags | `& $usdb --normalize-only -o .` |
+| Check for a CLI update | `& $usdb --update` |
+
+## Update the CLI
+
+When the portable CLI offers an update after a download, press `y` then
+Enter to install it, or just Enter to skip. Check again at any time with
+`./usdb-downloader --update` on Mac or this command in PowerShell.
+
+```powershell
+.\usdb-downloader.exe --update
+```
+
+The updater checks the archive against GitHub's SHA-256 digest and runs the
+new executable with `--version` before switching. The old executable and runtime stay
+available for rollback. You can remove both once the new version works.
+Only releases with a matching platform archive qualify. Local Mac builds
+are private, so rebuild from updated sources to upgrade them.
+
+Automatic checks run during interactive downloads once per 24 hours per
+output folder, tracked by `.usdb-update-check`. Cached-only runs, `--check`
+and `--normalize-only` stay offline. Python and Docker installs show the
+release link and leave installation to your existing tools.
+
+## Start with Docker
 
 1. From the project root, create the song folders.
 

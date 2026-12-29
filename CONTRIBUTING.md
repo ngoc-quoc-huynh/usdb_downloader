@@ -55,6 +55,32 @@ clearly and effectively.
 - **Explain use cases**: Share specific scenarios where your request would be useful.
 - **Be open to feedback**: Encourage discussion and be willing to refine your r.
 
+## Portable builds
+
+On Apple Silicon, install Homebrew FFmpeg and run `make portable` from the
+repository root. The build uses an isolated uv environment and PyInstaller's
+ad-hoc signing. No Developer ID credentials or notarization are required.
+It produces `dist/usdb-downloader-macos-arm64.tar.gz` after testing the
+upgrade and offline commands. The **Portable macOS CLI** workflow can
+test the build manually. Only private repositories run it on version tags
+and retain the artifact. It never publishes a Mac release.
+
+### Windows releases
+
+Run **Portable Windows CLI** manually to build a test artifact. By default,
+pushing a `v*` tag also builds one. The workflow tests a running Windows
+executable upgrading from the ZIP, then runs the offline commands on
+synthetic songs.
+
+Before public distribution, review all bundled licenses and arrange access
+to the required corresponding sources, including those for the
+[FFmpeg build](https://ffmpeg.org/legal.html). Set the repository Actions
+variable `WINDOWS_RELEASES` to `true` to move the automatic build from tag
+pushes to stable GitHub Releases. Publishing a release with a tag matching
+`v<project version>` then builds, tests and attaches
+`usdb-downloader-windows-x64.zip` once. The workflow never creates a release
+or replaces an existing asset.
+
 ## Commit messages
 
 Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) for final squashed

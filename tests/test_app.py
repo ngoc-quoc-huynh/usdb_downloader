@@ -8,7 +8,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, call
 
 import pytest
 
-from usdb_downloader import replaygain
+from usdb_downloader import replaygain, updates
 from usdb_downloader.app import App
 from usdb_downloader.console import Console
 from usdb_downloader.parser import File
@@ -59,6 +59,7 @@ def output_dir(tmp_path: Path) -> Path:
 @pytest.fixture
 def mock_console() -> MagicMock:
     console = MagicMock()
+    console.interactive = False
 
     @contextmanager
     def spinner_ctx(message: str):
@@ -121,6 +122,7 @@ async def test_verbose_download_logs_replaygain_failure(
 ) -> None:
     mock_songs(app, [sample_file])
     app._console = Console(enabled=False)
+    monkeypatch.setattr(updates, "available", MagicMock(return_value=None))
     app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
     app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
     monkeypatch.setattr(
@@ -246,6 +248,24 @@ async def test_run_summarizes_unreadable_file_when_all_inputs_fail(
     mock_console.print_summary.assert_called_once_with(
         processed=0, skipped=[], failures=[("Unreadable.txt", "Invalid UTF-8 text")]
     )
+
+
+@pytest.mark.asyncio
+async def test_update_notice_once_for_new_downloads_only(
+    app: App, mock_console: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = updates.Release("v2.10.0")
+    check = MagicMock(return_value=release)
+    monkeypatch.setattr(updates, "available", check)
+    mock_console.interactive = True
+    app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
+    app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
+    files = [File(name=str(i), video_id=f"{i:011}") for i in range(2)]
+    mock_songs(app, files)
+    assert await app.run() == release
+    mock_songs(app, files)
+    assert await app.run() is None
+    check.assert_called_once()
 
 
 @pytest.mark.asyncio

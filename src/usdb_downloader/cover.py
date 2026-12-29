@@ -9,6 +9,7 @@ from mutagen import MutagenError
 from mutagen.id3 import PictureType
 
 from usdb_downloader import audio_tags
+from usdb_downloader.portable import tool
 
 _SUFFIXES = (".jpg", ".jpeg", ".png")
 
@@ -39,7 +40,7 @@ def _image_suffix(data: bytes) -> str | None:
     # Decode one bounded image to validate it, then keep the original bytes.
     result = subprocess.run(
         [
-            "ffmpeg",
+            tool("ffmpeg"),
             "-v",
             "error",
             "-xerror",

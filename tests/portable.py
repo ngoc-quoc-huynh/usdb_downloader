@@ -1,0 +1,92 @@
+"""Exercise the unpacked CLI and, on Windows, upgrade a running test EXE."""
+
+import hashlib
+import os
+import subprocess
+import sys
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from usdb_downloader import updates
+from usdb_downloader.portable import BUNDLE, MACOS, RUNTIME
+
+
+def install(archive: Path) -> None:
+    exe = Path(sys.executable)
+    if not RUNTIME or RUNTIME.name != "runtime-v0.0.0":
+        raise RuntimeError("Run only as the disposable test build")
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    release = updates.Release(f"v{version('usdb-downloader')}", f"sha256:{digest}")
+    previous = exe.stat().st_ino
+    with (
+        patch.object(updates, "version", return_value="0.0.0"),
+        archive.open("rb") as source,
+        patch.object(updates, "urlopen", return_value=source),
+    ):
+        updates.install(release)
+    backup = exe.with_name(BUNDLE.binary("usdb-downloader-v0.0.0"))
+    assert backup.stat().st_ino == previous
+    assert exe.stat().st_ino != previous
+
+
+def check(bundle: Path, library: Path) -> None:
+    runtime = bundle / f"runtime-v{version('usdb-downloader')}"
+    cli = "usdb-downloader"
+    path = os.defpath if BUNDLE == MACOS else os.environ["SYSTEMROOT"] + r"\System32"
+
+    def run(program: str, *args: str) -> bytes:
+        folder = bundle if program == cli else runtime
+        return subprocess.run(
+            [folder / BUNDLE.binary(program), *args],
+            cwd=library,
+            env={
+                **os.environ,
+                "PATH": path,
+                "PYINSTALLER_RESET_ENVIRONMENT": "1",
+            },
+            check=True,
+            stdout=subprocess.PIPE,
+            timeout=60,
+        ).stdout
+
+    assert run(cli, "--version").decode().split()[-1] == runtime.name.removeprefix(
+        "runtime-v"
+    )
+    run("deno", "--version")
+    for script in ("core.min.js", "lib.min.js"):
+        assert (runtime / "yt_dlp_ejs/yt/solver" / script).is_file(), script
+    assert b"libx265" in run("ffmpeg", "-hide_banner", "-encoders")
+    run(
+        "ffmpeg",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=1",
+        "main.m4a",
+        "backing.mp3",
+    )
+    (library / "song.txt").write_text(
+        "#TITLE:Test\n#ARTIST:Test\n#BPM:120\n#MP3:main.m4a\n#INSTRUMENTAL:backing.mp3\n"
+    )
+    run(cli, "--normalize-only", "-o", ".")
+    run(cli, "--check", "-o", ".")
+    run(cli, "--check", "--deep", "-o", ".")
+    for track in ("main.m4a", "backing.mp3"):
+        tags = run("ffprobe", "-v", "error", "-show_entries", "format_tags", track)
+        assert b"replaygain_track_gain=" in tags.lower(), track
+        assert b"replaygain_track_peak=" in tags.lower(), track
+
+
+if __name__ == "__main__":
+    if BUNDLE == MACOS:
+        bundle = Path(sys.argv[1])
+    else:
+        install(Path(sys.argv[1]))
+        bundle = Path(sys.executable).parent
+    with TemporaryDirectory(prefix="Karaoke library ") as directory:
+        check(bundle, Path(directory))

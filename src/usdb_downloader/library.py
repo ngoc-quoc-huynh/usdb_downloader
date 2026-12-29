@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from usdb_downloader import media_pair, replaygain
 from usdb_downloader.parser import Parser
+from usdb_downloader.portable import tool
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -43,7 +44,7 @@ def _media(directory: Path, name: str, kind: str) -> Path:
 def _probe(path: Path, stream: str) -> bool:
     result = subprocess.run(
         [
-            "ffprobe",
+            tool("ffprobe"),
             "-v",
             "error",
             *_LOCAL_INPUT,
@@ -65,7 +66,7 @@ def _probe(path: Path, stream: str) -> bool:
 def _decode(path: Path, stream: str) -> bool:
     result = subprocess.run(
         [
-            "ffmpeg",
+            tool("ffmpeg"),
             "-nostdin",
             "-v",
             "error",
@@ -167,7 +168,7 @@ def run(
         console.print_failure("Missing or unsafe output directory")
         return 1
     program = "ffmpeg" if deep or normalize else "ffprobe"
-    if not shutil.which(program):
+    if not shutil.which(tool(program)):
         console.print_failure(f"{program} not installed")
         return 1
     passed = warnings = failed = 0

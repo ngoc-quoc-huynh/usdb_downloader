@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from contextlib import contextmanager
 from math import floor
 from threading import Lock
@@ -11,6 +12,7 @@ from rich.console import Console as RichConsole
 from rich.console import Group
 from rich.live import Live
 from rich.markup import escape as escape_markup
+from rich.prompt import Confirm
 from rich.spinner import Spinner
 from rich.text import Text
 
@@ -185,6 +187,25 @@ class Console:
     def _print(self, *args: Any, **kwargs: Any) -> None:
         if self._enabled:
             self._console.print(*args, emoji=False, **kwargs)
+
+    @property
+    def interactive(self) -> bool:
+        return self._console.is_interactive
+
+    def update_status(self, message: str) -> None:
+        self._console.print(Text(message))
+
+    def confirm_update(self, installed: str, tag: str, url: str) -> bool:
+        self._console.print(
+            Text(f"Update available · v{installed} → {tag}", style="bold cyan")
+        )
+        self._console.print(Text(url, style=f"link {url}"))
+        if not (self.interactive and sys.stdin and sys.stdin.isatty()):
+            return False
+        try:
+            return Confirm.ask("Update now?", default=False, console=self._console)
+        except EOFError:
+            return False
 
     def print_header(self, input_dir: Any, output_dir: Any, app_version: str) -> None:
         self._print("\n[bold cyan]🎵 USDB Downloader[/bold cyan]")

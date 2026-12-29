@@ -11,6 +11,7 @@ from mutagen.mp4 import MP4FreeForm
 from mutagen.mp4._atom import AtomError, Atoms
 
 from usdb_downloader import audio_tags
+from usdb_downloader.portable import tool
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -28,7 +29,7 @@ class ReplayGainError(Exception):
 def _measure(audio: Path) -> tuple[str, str]:
     result = subprocess.run(
         [
-            "ffmpeg",
+            tool("ffmpeg"),
             "-nostdin",
             "-hide_banner",
             "-nostats",

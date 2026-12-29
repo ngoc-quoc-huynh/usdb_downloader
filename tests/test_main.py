@@ -4,7 +4,7 @@ from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
 
-from usdb_downloader import main
+from usdb_downloader import main, updates
 
 
 @pytest.mark.parametrize(
@@ -74,3 +74,31 @@ def test_deep_requires_check(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit) as result:
         main._parse_args()
     assert result.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("answer", "tty", "install"),
+    [("y", True, True), ("", True, False), ("n", True, False), ("y", False, False)],
+)
+def test_update_requires_interactive_consent(
+    monkeypatch: pytest.MonkeyPatch, answer: str, tty: bool, install: bool
+) -> None:
+    release = updates.Release("v3.0.0", "sha256:" + "1" * 64)
+    monkeypatch.setattr(sys, "argv", ["usdb-downloader", "--update"])
+    with (
+        patch.object(main, "_setup_logging"),
+        patch.object(main, "App", side_effect=AssertionError("Downloader started")),
+        patch.object(updates, "latest", return_value=release),
+        patch.object(updates, "install") as update,
+        patch.object(sys.stdin, "isatty", return_value=tty),
+        patch.object(main.Console, "interactive", True),
+        patch("rich.console.Console.input", return_value=answer) as prompt,
+        pytest.raises(SystemExit) as result,
+    ):
+        main.main()
+    assert result.value.code == 0
+    assert prompt.called == tty
+    if install:
+        update.assert_called_once_with(release)
+    else:
+        update.assert_not_called()

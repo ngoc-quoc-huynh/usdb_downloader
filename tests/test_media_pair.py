@@ -36,6 +36,7 @@ class SongRun:
         self.text_path = self.base.with_suffix(".txt")
         self.cover_path = self.base.with_suffix(".jpg")
         self.console = MagicMock()
+        self.console.interactive = False
         self.console.print_song_step_spinner.return_value = nullcontext(
             self.console.print_song_step
         )

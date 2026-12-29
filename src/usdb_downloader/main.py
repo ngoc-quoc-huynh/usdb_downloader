@@ -8,7 +8,7 @@ from typing import Final
 
 from rich.logging import RichHandler
 
-from usdb_downloader import library
+from usdb_downloader import library, portable, updates
 from usdb_downloader.app import App
 from usdb_downloader.console import Console, safe_text
 
@@ -68,6 +68,11 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Add or repair ReplayGain tags offline",
     )
+    modes.add_argument(
+        "--update",
+        action="store_true",
+        help="Check for releases or update the portable Windows CLI",
+    )
     parser.add_argument(
         "-v",
         "--verbose",
@@ -84,13 +89,42 @@ def _parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.deep and not args.check:
         parser.error("--deep requires --check")
-    if not args.output_dir:
+    if not args.update and not args.output_dir:
         parser.error("Empty output directory. Use '.' for the current directory.")
-    if not (args.check or args.normalize_only) and not args.input_dir:
+    if not (args.update or args.check or args.normalize_only) and not args.input_dir:
         parser.error("Empty input directory. Use '.' for the current directory.")
     args.output_dir = Path(args.output_dir)
     args.input_dir = Path(args.input_dir)
     return args
+
+
+def _update(console: Console, release: updates.Release | None = None) -> int:
+    try:
+        if release is None:
+            console.update_status("Checking for updates…")
+            release = updates.latest()
+        if release is None:
+            console.update_status(f"USDB Downloader v{_app_version} is up to date.")
+        elif not release.digest:
+            hint = "Update using your original installation method."
+            if portable.RUNTIME and portable.BUNDLE == portable.MACOS:
+                hint = "Rebuild from the updated project with 'make portable'."
+            console.update_status(
+                f"Update available · {release.tag}\n{release.url}\n{hint}"
+            )
+        elif console.confirm_update(_app_version, release.tag, release.url):
+            console.update_status("Downloading and verifying the update…")
+            updates.install(release)
+            console.update_status(f"Updated to {release.tag}. Ready for your next run.")
+        else:
+            console.update_status("Skipped. Run with --update to try again later.")
+    except updates.UpdateError as error:
+        console.update_status(str(error))
+        return 1
+    except Exception:
+        console.update_status("Update failed. Check your connection and folder access.")
+        return 1
+    return 0
 
 
 def main() -> None:
@@ -100,6 +134,8 @@ def main() -> None:
     console = Console(local or not args.verbose)
 
     try:
+        if args.update:
+            raise SystemExit(_update(console))
         if local:
             raise SystemExit(
                 library.run(
@@ -114,17 +150,19 @@ def main() -> None:
             output_dir=args.output_dir,
             app_version=_app_version,
         )
-        asyncio.run(
+        release = asyncio.run(
             App(
                 input_dir=args.input_dir,
                 output_dir=args.output_dir,
                 console=console,
             ).run()
         )
+        if release:
+            _update(console, release)
     except KeyboardInterrupt:
         console.print_interrupt()
         logger.info("Interrupted by user")
-        if local:
+        if local or args.update:
             raise SystemExit(130) from None
     except Exception as e:
         console.print_failure(f"Application failed: {e}")
