@@ -108,7 +108,7 @@ def _update(console: Console, release: updates.Release | None = None) -> int:
         elif not release.digest:
             hint = "Update using your original installation method."
             if portable.RUNTIME and portable.BUNDLE == portable.MACOS:
-                hint = "Rebuild from the updated project with 'make portable'."
+                hint = "Download the Mac archive and extract it into a new folder."
             console.update_status(
                 f"Update available · {release.tag}\n{release.url}\n{hint}"
             )

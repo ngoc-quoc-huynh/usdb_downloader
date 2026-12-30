@@ -21,9 +21,11 @@ _FFMPEG_URL = (
     "ffmpeg-9.1-essentials_build.zip"
 )
 _FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+_MISE_FFMPEG = "github:jellyfin/jellyfin-ffmpeg"
+_NOTICES = ("LICENSE", "COPYING", "NOTICE")
 
 
-def freeze(root: Path, tag: str, script: str, *options: str) -> Path:
+def freeze(root: Path, tag: str, script: str) -> Path:
     subprocess.run(
         [
             sys.executable,
@@ -45,7 +47,6 @@ def freeze(root: Path, tag: str, script: str, *options: str) -> Path:
             str(root / "build"),
             "--specpath",
             str(root),
-            *options,
             str(Path(script).resolve()),
         ],
         check=True,
@@ -56,9 +57,14 @@ def freeze(root: Path, tag: str, script: str, *options: str) -> Path:
 def windows_ffmpeg(runtime: Path, work: Path) -> None:
     archive = work / "ffmpeg.zip"
     download_verified(_FFMPEG_URL, archive, f"sha256:{_FFMPEG_SHA256}")
+    files = {
+        "bin/ffmpeg.exe": "ffmpeg.exe",
+        "bin/ffprobe.exe": "ffprobe.exe",
+        "LICENSE": "licenses/FFmpeg.txt",
+        "README.txt": "licenses/FFmpeg-source.txt",
+    }
     with ZipFile(archive) as bundle:
-        for name in ("bin/ffmpeg.exe", "bin/ffprobe.exe", "LICENSE"):
-            target = "licenses/FFmpeg.txt" if name == "LICENSE" else Path(name).name
+        for name, target in files.items():
             with (
                 bundle.open(f"ffmpeg-9.1-essentials_build/{name}") as source,
                 (runtime / target).open("wb") as dest,
@@ -66,11 +72,25 @@ def windows_ffmpeg(runtime: Path, work: Path) -> None:
                 shutil.copyfileobj(source, dest)
 
 
+def macos_ffmpeg(runtime: Path) -> None:
+    """Add the FFmpeg locked in mise.lock, which needs no other libraries."""
+    subprocess.run(["mise", "install", _MISE_FFMPEG], check=True)
+    output = subprocess.check_output(["mise", "where", _MISE_FFMPEG], text=True)
+    folder = Path(output.strip())
+    for tool in ("ffmpeg", "ffprobe"):
+        shutil.copy(folder / tool, runtime)
+    shutil.copy("scripts/gpl-3.0.txt", runtime / "licenses/FFmpeg.txt")
+    (runtime / "licenses/FFmpeg-source.txt").write_text(
+        f"https://github.com/jellyfin/jellyfin-ffmpeg/tree/v{folder.name}\n"
+    )
+
+
 def copy_notices(runtime: Path) -> None:
     for name in ("LICENSE", "README.md"):
         shutil.copy(name, runtime)
     licenses = runtime / "licenses"
     licenses.mkdir()
+    shutil.copy("scripts/ffmpeg-notices.txt", licenses / "FFmpeg-notices.txt")
     python = Path(sysconfig.get_path("stdlib")) / "LICENSE.txt"
     if not python.is_file():
         python = Path(sys.base_prefix) / "LICENSE.txt"
@@ -78,7 +98,7 @@ def copy_notices(runtime: Path) -> None:
     for dist in distributions():
         for file in dist.files or ():
             if file.parts[0].endswith(".dist-info") and file.name.upper().startswith(
-                ("LICENSE", "COPYING", "NOTICE")
+                _NOTICES
             ):
                 target = licenses / file
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -86,15 +106,7 @@ def copy_notices(runtime: Path) -> None:
 
 
 def build(work: Path) -> None:
-    options: list[str] = []
-    ffmpeg = None
-    if BUNDLE == MACOS:
-        prefix = subprocess.check_output(["brew", "--prefix", "ffmpeg"], text=True)
-        ffmpeg = Path(prefix.strip())
-        # Collect the Homebrew dylibs and rewrite their paths for the bundle.
-        for tool in ("ffmpeg", "ffprobe"):
-            options.extend(["--add-binary", f"{ffmpeg / 'bin' / tool}:."])
-    app = freeze(work / "app", _TAG, "src/usdb_downloader/main.py", *options)
+    app = freeze(work / "app", _TAG, "src/usdb_downloader/main.py")
     runtime = app / runtime_name(_TAG)
     copy_notices(runtime)
     deno = next(
@@ -103,9 +115,8 @@ def build(work: Path) -> None:
     shutil.copy(str(deno.locate()), runtime)
 
     archive = work / BUNDLE.archive
-    if ffmpeg is not None:
-        for name in ("LICENSE.md", "COPYING.GPLv3"):
-            shutil.copy(ffmpeg / name, runtime / "licenses")
+    if BUNDLE == MACOS:
+        macos_ffmpeg(runtime)
         for exe in (
             app / BUNDLE.binary(),
             runtime / "ffmpeg",

@@ -244,7 +244,7 @@ def test_failed_windows_switch_restores_executable(
     assert set(windows_exe.parent.iterdir()) == before
 
 
-def test_private_mac_build_offers_rebuild_without_install(
+def test_mac_build_offers_download_without_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(portable, "BUNDLE", MACOS)
@@ -260,6 +260,6 @@ def test_private_mac_build_offers_rebuild_without_install(
         release = updates.available(tmp_path)
         assert release == updates.Release("v99.0.0")
         assert main._update(console, release) == 0
-        assert "make portable" in console.update_status.call_args.args[0]
+        assert "Download the Mac archive" in console.update_status.call_args.args[0]
         console.confirm_update.assert_not_called()
         install.assert_not_called()

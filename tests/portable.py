@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import re
 import subprocess
 import sys
 from importlib.metadata import version
@@ -32,6 +33,23 @@ def install(archive: Path) -> None:
     assert exe.stat().st_ino != previous
 
 
+def check_macos(runtime: Path) -> None:
+    """Hold the archive to the README, whatever macOS built it."""
+    magic = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"}
+    binaries: list[Path] = []
+    for file in runtime.rglob("*"):
+        if file.is_file():
+            with file.open("rb") as stream:
+                if stream.read(4) in magic:
+                    binaries.append(file)
+    for file in binaries:
+        commands = subprocess.check_output(["otool", "-l", file], text=True)
+        for line in commands.splitlines():
+            if line.split()[:1] == ["minos"]:
+                needs = line.split()[1]
+                assert int(needs.split(".")[0]) <= 15, f"{file} needs macOS {needs}"
+
+
 def check(bundle: Path, library: Path) -> None:
     runtime = bundle / f"runtime-v{version('usdb-downloader')}"
     cli = "usdb-downloader"
@@ -55,6 +73,17 @@ def check(bundle: Path, library: Path) -> None:
     assert run(cli, "--version").decode().split()[-1] == runtime.name.removeprefix(
         "runtime-v"
     )
+    if BUNDLE == MACOS:
+        check_macos(runtime)
+    licenses = runtime / "licenses"
+    assert b"GNU GENERAL PUBLIC LICENSE" in (licenses / "FFmpeg.txt").read_bytes()
+    assert b"https://github.com/" in (licenses / "FFmpeg-source.txt").read_bytes()
+    notices = (licenses / "FFmpeg-notices.txt").read_bytes()
+    options = run("ffmpeg", "-hide_banner", "-buildconf")
+    libraries = set(re.findall(rb"--enable-(lib\w+)", options))
+    assert libraries, "FFmpeg lists no libraries"
+    missing = {name for name in libraries if name not in notices}
+    assert not missing, f"FFmpeg-notices.txt lacks {missing}"
     run("deno", "--version")
     for script in ("core.min.js", "lib.min.js"):
         assert (runtime / "yt_dlp_ejs/yt/solver" / script).is_file(), script
