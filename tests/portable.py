@@ -1,4 +1,4 @@
-"""Exercise the unpacked CLI and, on Windows, upgrade a running test EXE."""
+"""Upgrade a running test build, then exercise the installed CLI."""
 
 import hashlib
 import os
@@ -11,34 +11,48 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from usdb_downloader import updates
-from usdb_downloader.portable import BUNDLE, MACOS, RUNTIME
+from usdb_downloader.portable import BUNDLE, MACOS, RUNTIME, RUNTIME_MARKER, inventory
 
 
 def install(archive: Path) -> None:
     exe = Path(sys.executable)
-    if not RUNTIME or RUNTIME.name != "runtime-v0.0.0":
+    if not RUNTIME or RUNTIME.name != "runtime-v0.0.1":
         raise RuntimeError("Run only as the disposable test build")
+    older = exe.with_name(BUNDLE.binary("usdb-downloader-v0.0.0"))
+    older_runtime = exe.with_name("runtime-v0.0.0")
+    older.touch()
+    older_runtime.mkdir()
+    digest, _, _ = inventory(older_runtime, older)
+    (older_runtime / RUNTIME_MARKER).write_bytes(digest)
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     release = updates.Release(f"v{version('usdb-downloader')}", f"sha256:{digest}")
     previous = exe.stat().st_ino
     with (
-        patch.object(updates, "version", return_value="0.0.0"),
+        patch.object(updates, "version", return_value="0.0.1"),
         archive.open("rb") as source,
         patch.object(updates, "urlopen", return_value=source),
     ):
         updates.install(release)
-    backup = exe.with_name(BUNDLE.binary("usdb-downloader-v0.0.0"))
+    backup = exe.with_name(BUNDLE.binary("usdb-downloader-v0.0.1"))
     assert backup.stat().st_ino == previous
     assert exe.stat().st_ino != previous
+    assert RUNTIME.is_dir()
+    assert not older.exists()
+    assert not older_runtime.exists()
+    installed = exe.parent / f"runtime-{release.tag}"
+    digest, _, _ = inventory(installed, exe)
+    assert (installed / RUNTIME_MARKER).read_bytes() == digest
 
 
 def check_macos(runtime: Path) -> None:
     """Hold the archive to the README, whatever macOS built it."""
     magic = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"}
     binaries: list[Path] = []
-    for file in runtime.rglob("*"):
-        if file.is_file():
+    # Path.rglob imports a module, which fails once the update replaced this EXE.
+    for folder, _, names in runtime.walk():
+        for name in names:
+            file = folder / name
             with file.open("rb") as stream:
                 if stream.read(4) in magic:
                     binaries.append(file)
@@ -112,10 +126,6 @@ def check(bundle: Path, library: Path) -> None:
 
 
 if __name__ == "__main__":
-    if BUNDLE == MACOS:
-        bundle = Path(sys.argv[1])
-    else:
-        install(Path(sys.argv[1]))
-        bundle = Path(sys.executable).parent
+    install(Path(sys.argv[1]))
     with TemporaryDirectory(prefix="Karaoke library ") as directory:
-        check(bundle, Path(directory))
+        check(Path(sys.executable).parent, Path(directory))

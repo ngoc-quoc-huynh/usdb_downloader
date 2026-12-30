@@ -71,7 +71,7 @@ def _parse_args() -> argparse.Namespace:
     modes.add_argument(
         "--update",
         action="store_true",
-        help="Check for releases or update the portable Windows CLI",
+        help="Check for releases or update the portable CLI",
     )
     parser.add_argument(
         "-v",
@@ -106,11 +106,9 @@ def _update(console: Console, release: updates.Release | None = None) -> int:
         if release is None:
             console.update_status(f"USDB Downloader v{_app_version} is up to date.")
         elif not release.digest:
-            hint = "Update using your original installation method."
-            if portable.RUNTIME and portable.BUNDLE == portable.MACOS:
-                hint = "Download the Mac archive and extract it into a new folder."
             console.update_status(
-                f"Update available · {release.tag}\n{release.url}\n{hint}"
+                f"Update available · {release.tag}\n{release.url}\n"
+                "Update using your original installation method."
             )
         elif console.confirm_update(_app_version, release.tag, release.url):
             console.update_status("Downloading and verifying the update…")
@@ -128,6 +126,14 @@ def _update(console: Console, release: updates.Release | None = None) -> int:
 
 
 def main() -> None:
+    if portable.RUNTIME and portable.BUNDLE == portable.MACOS:
+        with portable.runtime_lock(portable.RUNTIME):
+            _run()
+    else:
+        _run()
+
+
+def _run() -> None:
     args = _parse_args()
     _setup_logging(args.verbose)
     local = args.check or args.normalize_only

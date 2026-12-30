@@ -12,7 +12,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from usdb_downloader.portable import BUNDLE, MACOS, runtime_name
+from usdb_downloader.portable import (
+    BUNDLE,
+    MACOS,
+    RUNTIME_MARKER,
+    inventory,
+    runtime_name,
+)
 from usdb_downloader.updates import download_verified
 
 _TAG = f"v{version('usdb-downloader')}"
@@ -113,10 +119,15 @@ def build(work: Path) -> None:
         f for f in distribution("deno").files or () if f.name == BUNDLE.binary("deno")
     )
     shutil.copy(str(deno.locate()), runtime)
+    if BUNDLE == MACOS:
+        macos_ffmpeg(runtime)
+    else:
+        windows_ffmpeg(runtime, work)
+    digest, _, _ = inventory(runtime, app / BUNDLE.binary())
+    (runtime / RUNTIME_MARKER).write_bytes(digest)
 
     archive = work / BUNDLE.archive
     if BUNDLE == MACOS:
-        macos_ffmpeg(runtime)
         for exe in (
             app / BUNDLE.binary(),
             runtime / "ffmpeg",
@@ -127,17 +138,11 @@ def build(work: Path) -> None:
         with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
             for entry in app.iterdir():
                 tar.add(entry, arcname=entry.name)
-        test = work / "test"
-        with tarfile.open(archive) as tar:
-            tar.extractall(test, filter="data")
-        command = [sys.executable, "tests/portable.py", str(test.resolve())]
     else:
-        windows_ffmpeg(runtime, work)
         shutil.make_archive(str(archive.with_suffix("")), "zip", app)
-        test = freeze(work / "test", "v0.0.0", "tests/portable.py")
-        command = [str(test / BUNDLE.binary()), str(archive)]
 
-    subprocess.run(command, check=True, timeout=300)
+    test = freeze(work / "test", "v0.0.1", "tests/portable.py")
+    subprocess.run([test / BUNDLE.binary(), archive], check=True, timeout=300)
     output = Path("dist") / archive.name
     archive.replace(output)
     print(f"Tested {output}")

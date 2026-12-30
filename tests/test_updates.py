@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -11,7 +12,7 @@ from zipfile import ZipFile
 import pytest
 
 from usdb_downloader import main, portable, updates
-from usdb_downloader.portable import MACOS, WINDOWS
+from usdb_downloader.portable import MACOS, WINDOWS, Bundle
 
 
 @pytest.mark.parametrize(
@@ -37,17 +38,22 @@ def test_stable_releases_only(tmp_path: Path, tag: str, expected: str | None) ->
         )
 
 
-def test_windows_notice_requires_matching_archive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("bundle", "other"),
+    [(WINDOWS, MACOS), (MACOS, WINDOWS)],
+    ids=["windows", "macos"],
+)
+def test_portable_notice_requires_matching_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle: Bundle, other: Bundle
 ) -> None:
     monkeypatch.setattr(portable, "RUNTIME", tmp_path)
-    monkeypatch.setattr(portable, "BUNDLE", WINDOWS)
+    monkeypatch.setattr(portable, "BUNDLE", bundle)
     with patch.object(updates, "HTTPSConnection") as connect:
         response = connect.return_value.getresponse.return_value
         response.status = 200
-        asset = {"name": WINDOWS.archive, "state": "uploaded"}
+        asset = {"name": bundle.archive, "state": "uploaded"}
         wrong = {
-            "name": MACOS.archive,
+            "name": other.archive,
             "state": "uploaded",
             "digest": "sha256:" + "b" * 64,
         }
@@ -94,27 +100,54 @@ def test_failed_marker_replace_releases_lock(tmp_path: Path) -> None:
     assert not list(tmp_path.iterdir())
 
 
+@pytest.fixture(params=[WINDOWS, MACOS], ids=["windows", "macos"])
+def bundle(request: pytest.FixtureRequest) -> Bundle:
+    return request.param
+
+
 @pytest.fixture
-def windows_exe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    exe = tmp_path / "usdb-downloader.exe"
+def portable_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle: Bundle
+) -> Path:
+    exe = tmp_path / bundle.binary("usdb-downloader")
     exe.write_bytes(b"old")
     runtime = tmp_path / "runtime-v2.0.0"
     runtime.mkdir()
+    older = tmp_path / bundle.binary("usdb-downloader-v1.0.0")
+    older.write_bytes(b"older")
+    old_runtime = tmp_path / "runtime-v1.0.0"
+    old_runtime.mkdir()
+    (old_runtime / bundle.binary("deno")).write_bytes(b"tool")
+    digest, _, _ = portable.inventory(old_runtime, older)
+    (old_runtime / portable.RUNTIME_MARKER).write_bytes(digest)
     monkeypatch.setattr(sys, "executable", str(exe))
-    monkeypatch.setattr(portable, "BUNDLE", WINDOWS)
+    monkeypatch.setattr(portable, "BUNDLE", bundle)
     monkeypatch.setattr(portable, "RUNTIME", runtime)
     monkeypatch.setattr(updates, "version", MagicMock(return_value="2.0.0"))
     return exe
 
 
-def _archive(*, unsafe: bool = False) -> BytesIO:
+def _archive(bundle: Bundle, *, unsafe: bool = False) -> BytesIO:
+    files = {bundle.binary("usdb-downloader"): b"new"}
+    for tool in ("deno", "ffmpeg", "ffprobe"):
+        files[f"runtime-v3.0.0/{bundle.binary(tool)}"] = b"tool"
+    if unsafe:
+        files["runtime-v3.0.0/../../song.mp3"] = b"bad"
     data = BytesIO()
-    with ZipFile(data, "w") as archive:
-        archive.writestr("usdb-downloader.exe", b"new")
-        for tool in ("deno", "ffmpeg", "ffprobe"):
-            archive.writestr(f"runtime-v3.0.0/{tool}.exe", b"tool")
-        if unsafe:
-            archive.writestr("runtime-v3.0.0/../../song.mp3", b"bad")
+    if bundle == WINDOWS:
+        with ZipFile(data, "w") as archive:
+            for name, content in files.items():
+                archive.writestr(name, content)
+    else:
+        with tarfile.open(fileobj=data, mode="w:gz") as archive:
+            folder = tarfile.TarInfo("runtime-v3.0.0")
+            folder.type = tarfile.DIRTYPE
+            folder.mode = 0o755
+            archive.addfile(folder)
+            for name, content in files.items():
+                item = tarfile.TarInfo(name)
+                item.size = len(content)
+                archive.addfile(item, BytesIO(content))
     data.seek(0)
     return data
 
@@ -132,34 +165,206 @@ def version_check(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     return run
 
 
-def test_windows_install_keeps_previous_version(
-    windows_exe: Path, version_check: MagicMock
+def test_install_keeps_previous_version(
+    portable_exe: Path, bundle: Bundle, version_check: MagicMock
 ) -> None:
-    data = _archive()
+    data = _archive(bundle)
     with patch.object(updates, "urlopen", return_value=data) as opened:
         updates.install(_release(data))
 
     assert opened.call_args.kwargs["timeout"] > 0
     version_check.assert_called_once()
-    folder = windows_exe.parent
-    assert windows_exe.read_bytes() == b"new"
-    assert (folder / "usdb-downloader-v2.0.0.exe").read_bytes() == b"old"
+    folder = portable_exe.parent
+    assert portable_exe.read_bytes() == b"new"
+    assert (folder / bundle.binary("usdb-downloader-v2.0.0")).read_bytes() == b"old"
     assert (folder / "runtime-v2.0.0").is_dir()
-    assert (folder / "runtime-v3.0.0/deno.exe").is_file()
+    assert (folder / "runtime-v3.0.0" / bundle.binary("deno")).is_file()
+
+
+def test_install_removes_only_older_versions(
+    portable_exe: Path, bundle: Bundle, version_check: MagicMock
+) -> None:
+    folder = portable_exe.parent
+    unrelated = folder / "runtime-v1.2.3"
+    unrelated.mkdir()
+    (unrelated / "song.txt").write_text("keep")
+    for name in (
+        "runtime-v10.0.0",
+        "runtime-v1.0.0-backup",
+        "runtime-v1",
+        "1.0.0",
+        "songs",
+    ):
+        (folder / name).mkdir()
+    data = _archive(bundle)
+    with patch.object(updates, "urlopen", return_value=data):
+        updates.install(_release(data))
+
+    version_check.assert_called_once()
+    assert (unrelated / "song.txt").read_text() == "keep"
+    assert {path.name for path in folder.iterdir()} == {
+        unrelated.name,
+        bundle.binary("usdb-downloader"),
+        "runtime-v3.0.0",
+        bundle.binary("usdb-downloader-v2.0.0"),
+        "runtime-v2.0.0",
+        "runtime-v10.0.0",
+        "runtime-v1.0.0-backup",
+        "runtime-v1",
+        "1.0.0",
+        "songs",
+    }
+
+
+@pytest.mark.parametrize("change", ["added", "modified", "replaced", "unverified"])
+def test_cleanup_preserves_changed_version(
+    portable_exe: Path, bundle: Bundle, change: str
+) -> None:
+    folder = portable_exe.parent
+    runtime = folder / "runtime-v1.0.0"
+    exe = folder / bundle.binary("usdb-downloader-v1.0.0")
+    tool = runtime / bundle.binary("deno")
+    paths = {
+        "added": runtime / "song.txt",
+        "modified": tool,
+        "replaced": exe,
+        "unverified": runtime / portable.RUNTIME_MARKER,
+    }
+    personal = paths[change]
+    personal.write_bytes(b"mine")
+    updates._remove_older(folder, "2.0.0")
+    assert personal.read_bytes() == b"mine"
+    assert exe.is_file()
+    assert tool.is_file()
+
+
+@pytest.mark.parametrize("change", ["none", "added", "modified", "replaced"])
+def test_retry_partial_cleanup(
+    portable_exe: Path, bundle: Bundle, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    folder = portable_exe.parent
+    runtime = folder / "runtime-v1.0.0"
+    exe = folder / bundle.binary("usdb-downloader-v1.0.0")
+    tool = runtime / bundle.binary("deno")
+    unlink = Path.unlink
+
+    def locked(path: Path, missing_ok: bool = False) -> None:
+        if path == tool:
+            raise PermissionError
+        unlink(path, missing_ok)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "unlink", locked)
+        updates._remove_older(folder, "2.0.0")
+    assert not exe.exists()
+    assert tool.is_file()
+    assert (runtime / portable.RUNTIME_MARKER).is_file()
+
+    if change == "none":
+        updates._remove_older(folder, "2.0.0")
+        assert not runtime.exists()
+    else:
+        personal = {"added": runtime / "song.txt", "modified": tool, "replaced": exe}
+        personal[change].write_bytes(b"mine")
+        updates._remove_older(folder, "2.0.0")
+        assert personal[change].read_bytes() == b"mine"
+        assert tool.is_file()
+
+
+def test_retry_cleanup_after_directory_removal_fails(
+    portable_exe: Path, bundle: Bundle
+) -> None:
+    folder = portable_exe.parent
+    runtime = folder / "runtime-v1.0.0"
+    exe = folder / bundle.binary("usdb-downloader-v1.0.0")
+    (runtime / "licenses").mkdir()
+    checksums, _, _ = portable.inventory(runtime, exe)
+    marker = runtime / portable.RUNTIME_MARKER
+    marker.write_bytes(checksums)
+
+    with patch.object(Path, "rmdir", side_effect=PermissionError):
+        updates._remove_older(folder, "2.0.0")
+    assert marker.read_bytes() == checksums
+    assert not (runtime / bundle.binary("deno")).exists()
+    updates._remove_older(folder, "2.0.0")
+    assert not runtime.exists()
+
+
+def test_older_version_in_use_stays_complete(
+    portable_exe: Path,
+    bundle: Bundle,
+    version_check: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = portable_exe.parent
+    in_use = folder / bundle.binary("usdb-downloader-v1.0.0")
+    unlink = Path.unlink
+
+    def locked(path: Path, missing_ok: bool = False) -> None:
+        if path == in_use:
+            raise PermissionError
+        unlink(path, missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", locked)
+    other = folder / bundle.binary("usdb-downloader-v1.5.0")
+    other.touch()
+    runtime = folder / "runtime-v1.5.0"
+    runtime.mkdir()
+    digest, _, _ = portable.inventory(runtime, other)
+    (runtime / portable.RUNTIME_MARKER).write_bytes(digest)
+    data = _archive(bundle)
+    with patch.object(updates, "urlopen", return_value=data):
+        updates.install(_release(data))
+
+    version_check.assert_called_once()
+    assert portable_exe.read_bytes() == b"new"
+    assert in_use.is_file()
+    assert (folder / "runtime-v1.0.0" / bundle.binary("deno")).is_file()
+    assert not (folder / "runtime-v1.5.0").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows locks the executable")
+def test_running_copy_keeps_runtime_until_exit(
+    portable_exe: Path, bundle: Bundle
+) -> None:
+    folder = portable_exe.parent
+    runtime = folder / "runtime-v1.0.0"
+    exe = folder / bundle.binary("usdb-downloader-v1.0.0")
+    with portable.runtime_lock(runtime):
+        updates._remove_older(folder, "2.0.0")
+        assert exe.is_file()
+        assert (runtime / bundle.binary("deno")).is_file()
+    updates._remove_older(folder, "2.0.0")
+    assert not exe.exists()
+    assert not runtime.exists()
+
+
+def test_cleanup_failure_does_not_fail_install(
+    portable_exe: Path, bundle: Bundle, version_check: MagicMock
+) -> None:
+    data = _archive(bundle)
+    with (
+        patch.object(updates, "urlopen", return_value=data),
+        patch.object(updates, "_remove_older", side_effect=PermissionError),
+    ):
+        updates.install(_release(data))
+    version_check.assert_called_once()
+    assert portable_exe.read_bytes() == b"new"
 
 
 @pytest.mark.parametrize("problem", ["checksum", "oversized", "unsafe", "version"])
 def test_invalid_update_leaves_installation_unchanged(
-    windows_exe: Path,
+    portable_exe: Path,
+    bundle: Bundle,
     version_check: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
     problem: str,
 ) -> None:
-    folder = windows_exe.parent
+    folder = portable_exe.parent
     song = folder / "song.mp3"
     song.write_bytes(b"song")
     before = set(folder.iterdir())
-    data = _archive(unsafe=problem == "unsafe")
+    data = _archive(bundle, unsafe=problem == "unsafe")
     release = _release(data)
     if problem == "checksum":
         data.write(b"changed")
@@ -177,22 +382,23 @@ def test_invalid_update_leaves_installation_unchanged(
 
     assert version_check.called == (problem == "version")
     assert set(folder.iterdir()) == before
-    assert windows_exe.read_bytes() == b"old"
+    assert portable_exe.read_bytes() == b"old"
     assert song.read_bytes() == b"song"
 
 
 @pytest.mark.parametrize("interrupt_after", ["runtime", "backup", "install"])
-def test_interrupted_windows_update_keeps_a_working_installation(
-    windows_exe: Path,
+def test_interrupted_update_keeps_a_working_installation(
+    portable_exe: Path,
+    bundle: Bundle,
     version_check: MagicMock,
     monkeypatch: pytest.MonkeyPatch,
     interrupt_after: str,
 ) -> None:
-    folder = windows_exe.parent
+    folder = portable_exe.parent
     before = set(folder.iterdir())
-    backup = folder / "usdb-downloader-v2.0.0.exe"
+    backup = folder / bundle.binary("usdb-downloader-v2.0.0")
     runtime = folder / "runtime-v3.0.0"
-    interrupt_at = {"runtime": runtime, "backup": backup, "install": windows_exe}
+    interrupt_at = {"runtime": runtime, "backup": backup, "install": portable_exe}
     rename = Path.rename
 
     def interrupt(path: Path, target: Path) -> Path:
@@ -202,7 +408,7 @@ def test_interrupted_windows_update_keeps_a_working_installation(
         return result
 
     monkeypatch.setattr(Path, "rename", interrupt)
-    data = _archive()
+    data = _archive(bundle)
     with (
         patch.object(updates, "urlopen", return_value=data),
         pytest.raises(KeyboardInterrupt),
@@ -211,28 +417,52 @@ def test_interrupted_windows_update_keeps_a_working_installation(
 
     version_check.assert_called_once()
     if interrupt_after == "install":
-        assert windows_exe.read_bytes() == b"new"
+        assert portable_exe.read_bytes() == b"new"
         assert backup.read_bytes() == b"old"
-        assert (runtime / "deno.exe").is_file()
+        assert (runtime / bundle.binary("deno")).is_file()
         assert (folder / "runtime-v2.0.0").is_dir()
     else:
-        assert windows_exe.read_bytes() == b"old"
+        assert portable_exe.read_bytes() == b"old"
         assert set(folder.iterdir()) == before
 
 
-def test_failed_windows_switch_restores_executable(
-    windows_exe: Path, version_check: MagicMock, monkeypatch: pytest.MonkeyPatch
+def test_backup_created_during_download_is_preserved(
+    portable_exe: Path, bundle: Bundle, version_check: MagicMock
+) -> None:
+    backup = portable_exe.with_name(bundle.binary("usdb-downloader-v2.0.0"))
+
+    def create_backup(*args: object, **kwargs: object) -> MagicMock:
+        backup.write_bytes(b"personal")
+        return version_check.return_value
+
+    version_check.side_effect = create_backup
+    data = _archive(bundle)
+    with (
+        patch.object(updates, "urlopen", return_value=data),
+        pytest.raises(updates.UpdateError),
+    ):
+        updates.install(_release(data))
+    assert backup.read_bytes() == b"personal"
+    assert portable_exe.read_bytes() == b"old"
+    assert not (portable_exe.parent / "runtime-v3.0.0").exists()
+
+
+def test_failed_switch_restores_executable(
+    portable_exe: Path,
+    bundle: Bundle,
+    version_check: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     rename = Path.rename
 
     def fail_switch(path: Path, target: Path) -> Path:
-        if path.name == windows_exe.name and target == windows_exe:
+        if path.name == portable_exe.name and target == portable_exe:
             raise PermissionError
         return rename(path, target)
 
     monkeypatch.setattr(Path, "rename", fail_switch)
-    before = set(windows_exe.parent.iterdir())
-    data = _archive()
+    before = set(portable_exe.parent.iterdir())
+    data = _archive(bundle)
     with (
         patch.object(updates, "urlopen", return_value=data),
         pytest.raises(PermissionError),
@@ -240,15 +470,31 @@ def test_failed_windows_switch_restores_executable(
         updates.install(_release(data))
 
     version_check.assert_called_once()
-    assert windows_exe.read_bytes() == b"old"
-    assert set(windows_exe.parent.iterdir()) == before
+    assert portable_exe.read_bytes() == b"old"
+    assert set(portable_exe.parent.iterdir()) == before
 
 
-def test_mac_build_offers_download_without_install(
+def test_mac_update_rejects_links_outside_the_folder(tmp_path: Path) -> None:
+    archive = tmp_path / MACOS.archive
+    with tarfile.open(archive, "w:gz") as tar:
+        link = tarfile.TarInfo("runtime-v3.0.0/songs")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "../../songs"
+        tar.addfile(link)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    with (
+        patch.object(portable, "BUNDLE", MACOS),
+        pytest.raises(updates.UpdateError),
+    ):
+        updates._unpack(archive, stage, "v3.0.0")
+    assert not (stage / "runtime-v3.0.0/songs").is_symlink()
+
+
+def test_source_install_is_not_updated_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(portable, "BUNDLE", MACOS)
-    monkeypatch.setattr(portable, "RUNTIME", tmp_path)
+    monkeypatch.setattr(portable, "RUNTIME", None)
     with (
         patch.object(updates, "HTTPSConnection") as connect,
         patch.object(updates, "install") as install,
@@ -260,6 +506,6 @@ def test_mac_build_offers_download_without_install(
         release = updates.available(tmp_path)
         assert release == updates.Release("v99.0.0")
         assert main._update(console, release) == 0
-        assert "Download the Mac archive" in console.update_status.call_args.args[0]
+        assert "original installation" in console.update_status.call_args.args[0]
         console.confirm_update.assert_not_called()
         install.assert_not_called()

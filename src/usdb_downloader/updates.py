@@ -7,17 +7,21 @@ import re
 import stat
 import subprocess
 import sys
+import tarfile
 import zipfile
+from contextlib import suppress
 from http.client import HTTPSConnection
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import time
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.request import urlopen
 
 from usdb_downloader import portable
-from usdb_downloader.portable import WINDOWS
+from usdb_downloader.staging import staging_directory
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 _REPO = "ngoc-quoc-huynh/usdb_downloader"
 _MAX_DOWNLOAD = 512 * 1024 * 1024
@@ -58,15 +62,16 @@ def latest() -> Release | None:
     installed = tuple(map(int, version("usdb-downloader").split(".")))
     if tuple(map(int, tag[1:].split("."))) <= installed:
         return None
-    if not portable.RUNTIME or portable.BUNDLE != WINDOWS:
+    if not portable.RUNTIME:
         return Release(tag)
 
+    archive = portable.BUNDLE.archive
     for asset in release.get("assets", []):
-        if asset.get("name") == WINDOWS.archive and asset.get("state") == "uploaded":
+        if asset.get("name") == archive and asset.get("state") == "uploaded":
             digest = asset.get("digest")
             if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 return Release(tag, digest)
-    raise UpdateError(f"No verified {WINDOWS.archive} is available for {tag} yet.")
+    raise UpdateError(f"No verified {archive} is available for {tag} yet.")
 
 
 def _claim_check(output_dir: Path) -> bool:
@@ -115,25 +120,35 @@ def download_verified(url: str, archive: Path, expected_digest: str) -> None:
 
 def _unpack(archive: Path, stage: Path, tag: str) -> Path:
     runtime = stage / portable.runtime_name(tag)
-    exe = stage / WINDOWS.binary()
-    remaining = 2 * _MAX_DOWNLOAD
+    exe = stage / portable.BUNDLE.binary()
 
-    with zipfile.ZipFile(archive) as bundle:
-        for item in bundle.infolist():
-            remaining -= item.file_size
+    def check(items: Iterable[tuple[str, int]]) -> None:
+        remaining = 2 * _MAX_DOWNLOAD
+        for name, size in items:
+            remaining -= size
             if remaining < 0:
                 raise UpdateError("The unpacked update exceeds the size limit.")
-            name = item.filename
             if (
-                (name != exe.name and not name.startswith(runtime.name + "/"))
+                (name != exe.name and not f"{name}/".startswith(f"{runtime.name}/"))
                 or ".." in name.split("/")
                 or "\\" in name
                 or ":" in name
             ):
                 raise UpdateError("Unexpected update contents.")
-        bundle.extractall(stage)
 
-    tools = [runtime / WINDOWS.binary(n) for n in ("ffmpeg", "ffprobe", "deno")]
+    if portable.BUNDLE == portable.WINDOWS:
+        with zipfile.ZipFile(archive) as bundle:
+            check((item.filename, item.file_size) for item in bundle.infolist())
+            bundle.extractall(stage)
+    else:
+        with tarfile.open(archive, "r:gz") as bundle:
+            check((item.name, item.size) for item in bundle)
+            try:
+                bundle.extractall(stage, filter="data")
+            except tarfile.FilterError as error:
+                raise UpdateError("Unexpected update contents.") from error
+
+    tools = [runtime / portable.BUNDLE.binary(n) for n in ("ffmpeg", "ffprobe", "deno")]
     for path in [exe, *tools]:
         if not path.is_file(follow_symlinks=False):
             raise UpdateError(f"The update is missing a usable {path.name}.")
@@ -150,25 +165,69 @@ def _unpack(archive: Path, stage: Path, tag: str) -> Path:
     return runtime
 
 
+def _remove_older(folder: Path, previous: str) -> None:
+    """Delete versions older than the one kept for rollback."""
+    # The running app loads modules from its EXE by path, and that is now the
+    # new EXE. Avoid first-time imports here, such as the one in Path.glob.
+    pattern = portable.runtime_name(r"v([0-9]+\.[0-9]+\.[0-9]+)")
+    keep = tuple(map(int, previous.split(".")))
+    for runtime in folder.iterdir():
+        match = re.fullmatch(pattern, runtime.name)
+        if not match:
+            continue
+        number = match[1]
+        if tuple(map(int, number.split("."))) >= keep:
+            continue
+        marker = runtime / portable.RUNTIME_MARKER
+        if (
+            not runtime.is_dir(follow_symlinks=False)
+            or runtime.is_junction()
+            or not marker.is_file(follow_symlinks=False)
+        ):
+            continue
+        with suppress(OSError), portable.runtime_lock(runtime, exclusive=True):
+            exe = folder / portable.BUNDLE.binary(f"usdb-downloader-v{number}")
+            with marker.open("rb") as stream:
+                expected = stream.read(portable.MAX_INVENTORY_BYTES + 1)
+            if len(expected) > portable.MAX_INVENTORY_BYTES:
+                continue
+            actual, files, folders = portable.inventory(runtime, exe)
+            # Require a full match before starting. After the EXE is gone,
+            # every remaining entry must still match its packaged checksum.
+            if exe in files:
+                if actual != expected:
+                    continue
+            elif not set(actual.splitlines()) <= set(expected.splitlines()):
+                continue
+            # Unlink the EXE first (Windows locks it while running). Never
+            # recursively delete a folder that might have gained new files.
+            for path in files:
+                path.unlink()
+            for directory in reversed(folders):
+                if directory != runtime:
+                    directory.rmdir()
+            marker.unlink()
+            runtime.rmdir()
+
+
 def install(release: Release) -> None:
-    """Stage a fresh runtime and keep the previous executable for rollback."""
+    """Stage a fresh runtime and retain the previous version for rollback."""
     exe = Path(sys.executable)
     if (
         not portable.RUNTIME
-        or portable.BUNDLE != WINDOWS
         or not release.digest
-        or exe.name.lower() != WINDOWS.binary()
+        or exe.name.lower() != portable.BUNDLE.binary()
     ):
-        raise UpdateError("Run the original portable Windows EXE to update in place.")
+        raise UpdateError("Run the original portable app to update in place.")
     folder = exe.parent
-    backup = folder / WINDOWS.binary(f"usdb-downloader-v{version('usdb-downloader')}")
+    previous = version("usdb-downloader")
+    backup = folder / portable.BUNDLE.binary(f"usdb-downloader-v{previous}")
     destination = folder / portable.runtime_name(release.tag)
     if any(p.exists(follow_symlinks=False) for p in (backup, destination)):
         raise UpdateError("Update files exist. Extract a fresh copy separately.")
 
-    with TemporaryDirectory(dir=folder) as directory:
-        stage = Path(directory)
-        archive = stage / WINDOWS.archive
+    with staging_directory(folder) as stage:
+        archive = stage / portable.BUNDLE.archive
         url = (
             f"https://github.com/{_REPO}/releases/download/{release.tag}/{archive.name}"
         )
@@ -176,9 +235,12 @@ def install(release: Release) -> None:
         runtime = _unpack(archive, stage, release.tag)
         # Windows locks loaded files. Leave the old runtime where it is and
         # rename the running executable instead of trying to overwrite it.
-        new_exe = stage / WINDOWS.binary()
+        new_exe = stage / portable.BUNDLE.binary()
         try:
             runtime.rename(destination)
+            # POSIX rename can overwrite a file created during the download.
+            if backup.exists(follow_symlinks=False):
+                raise UpdateError("Backup already exists. Update cancelled.")
             exe.rename(backup)
             new_exe.rename(exe)
         except BaseException:
@@ -189,3 +251,6 @@ def install(release: Release) -> None:
                     backup.rename(exe)
                 destination.rename(runtime)
             raise
+
+    with suppress(OSError):
+        _remove_older(folder, previous)
