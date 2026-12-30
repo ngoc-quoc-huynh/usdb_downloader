@@ -16,6 +16,6 @@
       "before 7am on monday"
     ]
   },
-  "rebaseWhen": "never",
-  "enabled": false
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional"
 }
