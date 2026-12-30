@@ -65,6 +65,11 @@ jobs:
       contents: write
 
     steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Create a draft with both downloads
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,4 +77,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           gh run download "$GITHUB_RUN_ID" --dir files
-          gh release create "$TAG" files/*/* --draft --verify-tag --title "$TAG" --generate-notes
+          awk -v heading="[${TAG#v}]" \
+            '$1 == "##" { found = $2 == heading; next } found' CHANGELOG.md > notes.md
+          gh release create "$TAG" files/*/* --draft --verify-tag --title "$TAG" \
+            --notes-file notes.md
