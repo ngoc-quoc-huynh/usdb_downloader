@@ -26,7 +26,7 @@ class Bundle(NamedTuple):
 
 
 MACOS = Bundle("usdb-downloader-macos-arm64.tar.gz", "")
-WINDOWS = Bundle("usdb-downloader-windows-x64.zip", ".exe")
+WINDOWS = Bundle("usdb-downloader-windows-x64-setup.exe", ".exe")
 BUNDLE = MACOS if sys.platform == "darwin" else WINDOWS
 
 _bundle = getattr(sys, "_MEIPASS", None)

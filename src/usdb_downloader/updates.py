@@ -8,7 +8,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-import zipfile
 from contextlib import suppress
 from http.client import HTTPSConnection
 from importlib.metadata import version
@@ -19,6 +18,11 @@ from urllib.request import urlopen
 
 from usdb_downloader import portable
 from usdb_downloader.staging import staging_directory
+
+if sys.platform == "win32":
+    import winreg
+else:
+    winreg = None
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -137,9 +141,19 @@ def _unpack(archive: Path, stage: Path, tag: str) -> Path:
                 raise UpdateError("Unexpected update contents.")
 
     if portable.BUNDLE == portable.WINDOWS:
-        with zipfile.ZipFile(archive) as bundle:
-            check((item.filename, item.file_size) for item in bundle.infolist())
-            bundle.extractall(stage)
+        # Portable mode only unpacks. It leaves PATH and the uninstaller alone.
+        subprocess.run(
+            [
+                archive,
+                "/VERYSILENT",
+                "/SUPPRESSMSGBOXES",
+                "/NORESTART",
+                "/PORTABLE=1",
+                f"/DIR={stage}",
+            ],
+            timeout=300,
+            check=True,
+        )
     else:
         with tarfile.open(archive, "r:gz") as bundle:
             check((item.name, item.size) for item in bundle)
@@ -210,6 +224,20 @@ def _remove_older(folder: Path, previous: str) -> None:
             runtime.rmdir()
 
 
+def _show_version(folder: Path, number: str) -> None:
+    """Correct the version that the Windows settings show for the installed app."""
+    if winreg is None:
+        return
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\usdb-downloader_is1",
+        access=winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE,
+    ) as key:
+        # An unpacked copy elsewhere must not change the installed one.
+        if Path(winreg.QueryValueEx(key, "InstallLocation")[0]) == folder:
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, number)
+
+
 def install(release: Release) -> None:
     """Stage a fresh runtime and retain the previous version for rollback."""
     exe = Path(sys.executable)
@@ -224,7 +252,7 @@ def install(release: Release) -> None:
     backup = folder / portable.BUNDLE.binary(f"usdb-downloader-v{previous}")
     destination = folder / portable.runtime_name(release.tag)
     if any(p.exists(follow_symlinks=False) for p in (backup, destination)):
-        raise UpdateError("Update files exist. Extract a fresh copy separately.")
+        raise UpdateError("Update files exist. Install a fresh copy from GitHub.")
 
     with staging_directory(folder) as stage:
         archive = stage / portable.BUNDLE.archive
@@ -252,5 +280,7 @@ def install(release: Release) -> None:
                 destination.rename(runtime)
             raise
 
+    with suppress(OSError):
+        _show_version(folder, release.tag[1:])
     with suppress(OSError):
         _remove_older(folder, previous)

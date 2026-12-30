@@ -1,4 +1,4 @@
-"""Build and smoke-test the native portable archive."""
+"""Build and smoke-test the native download."""
 
 import os
 import platform
@@ -111,6 +111,21 @@ def copy_notices(runtime: Path) -> None:
                 shutil.copyfile(str(file.locate()), target)
 
 
+def windows_setup(app: Path, setup: Path) -> None:
+    subprocess.run(
+        [
+            shutil.which("iscc") or r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "/Qp",
+            f"/DVersion={_TAG[1:]}",
+            f"/DApp={app.resolve()}",
+            f"/O{setup.parent.resolve()}",
+            f"/F{setup.stem}",
+            "scripts/installer.iss",
+        ],
+        check=True,
+    )
+
+
 def build(work: Path) -> None:
     app = freeze(work / "app", _TAG, "src/usdb_downloader/main.py")
     runtime = app / runtime_name(_TAG)
@@ -139,7 +154,7 @@ def build(work: Path) -> None:
             for entry in app.iterdir():
                 tar.add(entry, arcname=entry.name)
     else:
-        shutil.make_archive(str(archive.with_suffix("")), "zip", app)
+        windows_setup(app, archive)
 
     test = freeze(work / "test", "v0.0.1", "tests/portable.py")
     subprocess.run([test / BUNDLE.binary(), archive], check=True, timeout=300)

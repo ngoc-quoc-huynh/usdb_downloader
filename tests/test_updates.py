@@ -7,7 +7,6 @@ import tarfile
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
-from zipfile import ZipFile
 
 import pytest
 
@@ -127,27 +126,29 @@ def portable_exe(
     return exe
 
 
-def _archive(bundle: Bundle, *, unsafe: bool = False) -> BytesIO:
+def _files(bundle: Bundle) -> dict[str, bytes]:
     files = {bundle.binary("usdb-downloader"): b"new"}
     for tool in ("deno", "ffmpeg", "ffprobe"):
         files[f"runtime-v3.0.0/{bundle.binary(tool)}"] = b"tool"
+    return files
+
+
+def _archive(bundle: Bundle, *, unsafe: bool = False) -> BytesIO:
+    if bundle == WINDOWS:
+        return BytesIO(b"setup")
+    files = _files(bundle)
     if unsafe:
         files["runtime-v3.0.0/../../song.mp3"] = b"bad"
     data = BytesIO()
-    if bundle == WINDOWS:
-        with ZipFile(data, "w") as archive:
-            for name, content in files.items():
-                archive.writestr(name, content)
-    else:
-        with tarfile.open(fileobj=data, mode="w:gz") as archive:
-            folder = tarfile.TarInfo("runtime-v3.0.0")
-            folder.type = tarfile.DIRTYPE
-            folder.mode = 0o755
-            archive.addfile(folder)
-            for name, content in files.items():
-                item = tarfile.TarInfo(name)
-                item.size = len(content)
-                archive.addfile(item, BytesIO(content))
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        folder = tarfile.TarInfo("runtime-v3.0.0")
+        folder.type = tarfile.DIRTYPE
+        folder.mode = 0o755
+        archive.addfile(folder)
+        for name, content in files.items():
+            item = tarfile.TarInfo(name)
+            item.size = len(content)
+            archive.addfile(item, BytesIO(content))
     data.seek(0)
     return data
 
@@ -159,10 +160,23 @@ def _release(data: BytesIO) -> updates.Release:
 
 @pytest.fixture
 def version_check(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-    run = MagicMock()
-    run.return_value.stdout = b"cli 3.0.0"
+    check = MagicMock()
+    check.return_value.stdout = b"cli 3.0.0"
+
+    def run(command: list[str | Path], **kwargs: object) -> object:
+        if Path(command[0]).name != "usdb-downloader-windows-x64-setup.exe":
+            return check(command, **kwargs)
+        # Without this option, the setup would change PATH and the uninstaller.
+        assert "/PORTABLE=1" in command
+        folder = next(str(c)[5:] for c in command if str(c).startswith("/DIR="))
+        for name, content in _files(WINDOWS).items():
+            file = Path(folder) / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(content)
+        return MagicMock()
+
     monkeypatch.setattr(subprocess, "run", run)
-    return run
+    return check
 
 
 def test_install_keeps_previous_version(
@@ -352,6 +366,20 @@ def test_cleanup_failure_does_not_fail_install(
     assert portable_exe.read_bytes() == b"new"
 
 
+def test_settings_failure_does_not_fail_install(
+    portable_exe: Path, bundle: Bundle, version_check: MagicMock
+) -> None:
+    data = _archive(bundle)
+    with (
+        patch.object(updates, "urlopen", return_value=data),
+        patch.object(updates, "_show_version", side_effect=PermissionError) as show,
+    ):
+        updates.install(_release(data))
+    version_check.assert_called_once()
+    show.assert_called_once_with(portable_exe.parent, "3.0.0")
+    assert portable_exe.read_bytes() == b"new"
+
+
 @pytest.mark.parametrize("problem", ["checksum", "oversized", "unsafe", "version"])
 def test_invalid_update_leaves_installation_unchanged(
     portable_exe: Path,
@@ -360,6 +388,8 @@ def test_invalid_update_leaves_installation_unchanged(
     monkeypatch: pytest.MonkeyPatch,
     problem: str,
 ) -> None:
+    if bundle == WINDOWS and problem == "unsafe":
+        pytest.skip("The setup only writes inside its folder")
     folder = portable_exe.parent
     song = folder / "song.mp3"
     song.write_bytes(b"song")

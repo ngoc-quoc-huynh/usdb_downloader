@@ -18,15 +18,22 @@ Prefer to run from source? See [Local development](CONTRIBUTING.md#local-develop
 
 ### Windows x64
 
-1. Download `usdb-downloader-windows-x64.zip` from [Releases][releases]
-   and extract it into a writable folder.
-   Keep the EXE beside its `runtime-v…` folder. Both are required.
-2. Open PowerShell, adjust the path to the EXE and check the version.
+1. Download `usdb-downloader-windows-x64-setup.exe` from
+   [Releases][releases] and run it. It needs no administrator rights.
+   The file is not signed, so Windows may show a warning. To continue,
+   choose **More info → Run anyway**, but only for a file you trust.
+2. Open a **new** PowerShell window and check the version.
 
    ```powershell
-   $usdb = 'C:\Tools\USDB\usdb-downloader.exe'
-   & $usdb --version
+   usdb-downloader --version
    ```
+
+To remove the app, uninstall **USDB Downloader** in the Windows settings or
+run this command.
+
+```powershell
+winget uninstall "USDB Downloader"
+```
 
 ### macOS (Apple Silicon)
 
@@ -74,8 +81,7 @@ docker compose run --rm --build usdb-downloader
 
 ## Commands
 
-Replace the example paths below with your own. On Windows, use `& $usdb` in
-place of `usdb-downloader` in the same PowerShell session.
+Replace the example paths below with your own.
 
 `-i` is the folder with your USDB text files and `-o` is your song library.
 Without them, the app uses `./songs/input` and `./songs/output`. Run
@@ -141,10 +147,15 @@ docker compose run --rm --build -v "$library:/app/output:rw" usdb-downloader --n
 The app checks for a new release once a day when you download songs. To check
 yourself, run `usdb-downloader --update`.
 
-- **Windows and macOS:** press `y` then Enter to install. The previous version
-  stays in the folder so you can go back.
+- **Windows and macOS:** press `y` then Enter to install.
 - **Docker:** download the project again. The Docker commands above rebuild
   the image.
+
+To run the previous version without removing the update, replace `2.3.0`
+with your previous version number.
+
+- **Windows (PowerShell):** `& "$env:LOCALAPPDATA\Programs\USDB Downloader\usdb-downloader-v2.3.0.exe"`
+- **macOS (Terminal):** `~/USDB/usdb-downloader-v2.3.0`
 
 ## Troubleshooting
 

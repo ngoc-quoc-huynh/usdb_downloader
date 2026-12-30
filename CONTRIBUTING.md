@@ -68,20 +68,22 @@ licensed under the [BSD-3-Clause License](LICENSE).
 1. Update the version in `pyproject.toml` and `src/usdb_downloader/__init__.py`.
    Run `uv lock`, add the changes to [CHANGELOG.md](CHANGELOG.md) and commit.
 2. Push a tag that matches the version, such as `v2.3.0`. GitHub builds and
-   tests the Windows and Mac archives. If both pass, it creates a draft
-   release with both files.
+   tests the Windows installer and the Mac archive. If both pass, it creates
+   a draft release with both files.
 3. Make sure you can provide the source code that the bundled licenses
    require, including for [FFmpeg](https://ffmpeg.org/legal.html) and its
    libraries.
 4. On GitHub, open the draft under **Releases**, edit the notes and publish it.
 
 To test the builds without a release, open **Actions → Release → Run
-workflow** on GitHub and download the archives from the run's **Artifacts**.
+workflow** on GitHub and download the files from the run's **Artifacts**.
 
 On an Apple Silicon Mac or Windows x64, run `make portable` to build and
-test the archive locally. The script needs `sh` and `uv`. On Windows,
-you can also run `sh scripts/build_portable.sh` from Git Bash.
-The tested archive appears in `dist/`.
+test the download locally. The script needs `sh` and `uv`. On Windows,
+it also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php), and you
+can run `sh scripts/build_portable.sh` from Git Bash.
+The tested file appears in `dist/`. Only CI tests a full Windows install
+and uninstall, because that test replaces your user `PATH`.
 
 When you change the bundled FFmpeg, also update the library licenses in
 `scripts/ffmpeg-notices.txt`.

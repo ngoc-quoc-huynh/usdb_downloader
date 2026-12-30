@@ -15,7 +15,7 @@ jobs:
       matrix:
         include:
           - os: windows-2025
-            file: usdb-downloader-windows-x64.zip
+            file: usdb-downloader-windows-x64-setup.exe
           - os: macos-15
             file: usdb-downloader-macos-arm64.tar.gz
     runs-on: ${{ matrix.os }}
@@ -33,11 +33,18 @@ jobs:
           version: "2026.12.17"
           install_args: "uv"
 
-      - name: Build and test the archive
+      - name: Build and test the download
         shell: bash
         run: sh scripts/build_portable.sh
 
-      - name: Save the archive
+      - name: Test the installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          uv run --isolated --locked --no-dev --python 3.15 \
+            python tests/installer.py dist/${{ matrix.file }}
+
+      - name: Save the download
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.os }}
@@ -58,7 +65,7 @@ jobs:
       contents: write
 
     steps:
-      - name: Create a draft with both archives
+      - name: Create a draft with both downloads
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
