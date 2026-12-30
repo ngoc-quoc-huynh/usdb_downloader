@@ -1,12 +1,11 @@
-<!--
-  Thank you for contributing to usdb_downloader!
+## Summary
 
-  Please provide a clear and concise title for your pull request, and describe the changes you’ve made in detail below.
+<!-- What changed and why? -->
 
-  Before submitting, please review our contribution guidelines:
-  https://github.com/ngoc-quoc-huynh/usdb_downloader/blob/main/CONTRIBUTING.md
--->
+## Testing
 
-## Related Issues
+<!-- Which checks passed, failed or were skipped? -->
 
-<!-- If this pull request addresses one or more issues, please reference them here (e.g., Fixes #123). -->
+## Related issues
+
+<!-- Example: Fixes #123 -->

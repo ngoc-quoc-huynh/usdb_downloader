@@ -1,73 +1,87 @@
 # Contributing to USDB Downloader
 
 Read the [code of conduct](CODE_OF_CONDUCT.md) and check existing issues
-before opening a [bug report](.github/ISSUE_TEMPLATE/bug.yml) or
-[feature request](.github/ISSUE_TEMPLATE/feature-request.yml).
+before [reporting a bug or requesting a feature](https://github.com/ngoc-quoc-huynh/usdb_downloader/issues/new/choose).
 Include steps to reproduce bugs and remove secrets from logs.
 
-## Development
+## Local development
 
-Create a branch from `main`. Install
-[mise](https://mise.jdx.dev/installing-mise.html), which provides Python, uv
-and FFmpeg. From the repository root, run
+These steps work on Apple Silicon Macs and x64 Linux.
 
-```sh
-mise trust
-mise install
-uv sync --locked
-uv run usdb-downloader --help
-```
+1. Clone the repository and open the project folder.
 
-Keep changes focused. Add tests for changed behavior using temporary
-directories, synthetic media and mocked downloads. Run these checks
-before submitting a pull request.
+   ```sh
+   git clone https://github.com/ngoc-quoc-huynh/usdb_downloader.git
+   cd usdb_downloader
+   ```
 
-```sh
-uv run ruff format src/ tests/ scripts/ --check
-uv run ruff check src/ tests/ scripts/
-uv run pyright src/ tests/ scripts/
-uv run pytest -v --tb=long
-```
+2. Install [mise](https://mise.jdx.dev/installing-mise.html) and
+   [activate it in your shell](https://mise.jdx.dev/getting-started.html).
+3. Review [`mise.toml`](mise.toml), then install Python, uv and FFmpeg.
 
-Describe the change and how you tested it. Mention any skipped checks.
+   ```sh
+   mise trust
+   mise install
+   uv run usdb-downloader --help
+   ```
+
+Run the [README examples](README.md#download-songs) from the project root.
+Prefix each command with `uv run` and use your library's full path instead
+of `.`. After pulling updates, run `mise install` again.
+
+## Make a change
+
+1. Create a branch from `main` and keep the change focused.
+2. Add tests for changed behavior. Use temporary directories, synthetic media
+   and mocked downloads.
+3. Run the same checks as CI. This checks formatting, lint and types, then
+   runs the tests without changing your code.
+
+   ```sh
+   make check
+   ```
+
+   Use `make fix_style` to apply formatting and simple lint fixes.
+
+4. Open a pull request. Describe the change, how you tested it and any checks
+   you skipped.
 
 To update a pinned tool, change its version in `mise.toml`, run `mise lock`
 and commit both files. CI installs the exact versions in `mise.lock`.
 
-## Portable builds
-
-On Apple Silicon, install Homebrew FFmpeg and run `make portable` from the
-repository root. The build uses an isolated uv environment and PyInstaller's
-ad-hoc signing. No Developer ID credentials or notarization are required.
-It produces `dist/usdb-downloader-macos-arm64.tar.gz` after testing the
-offline commands from the extracted archive. Run **Portable macOS CLI**
-manually to test the build. Only private repositories run it on
-version tags and retain the artifact. It never publishes a Mac release.
-
-### Windows releases
-
-Run **Portable Windows CLI** manually to build a test artifact. By default,
-pushing a `v*` tag also builds one. The workflow tests a running Windows
-executable upgrading from the ZIP, then runs the offline commands on
-synthetic songs.
-
-Before public distribution, review all bundled licenses and arrange access
-to the required corresponding sources, including those for the
-[FFmpeg build](https://ffmpeg.org/legal.html). Set the repository Actions
-variable `WINDOWS_RELEASES` to `true` to move the automatic build from tag
-pushes to stable GitHub Releases. Publishing a release with a tag matching
-`v<project version>` then builds, tests and attaches
-`usdb-downloader-windows-x64.zip` once. The workflow never creates a release
-or replaces an existing asset.
-
 ## Commit messages
 
-Follow [Conventional Commits 1.0.0](https://www.conventionalcommits.org/en/v1.0.0/) for final squashed
-commits, using `type: summary` or `type(scope): summary`. Keep summaries short and imperative; add a
-scope when it helps identify the concern. Use `chore(deps)` for routine dependency upgrades. Mark
-breaking changes with `!` after the type or scope, or with a `BREAKING CHANGE:` footer.
+Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
+for final squashed commits: `type: summary` or `type(scope): summary`.
+
+- Keep the summary short and imperative.
+- Use `chore(deps)` for routine dependency updates.
+- Mark breaking changes with `!` or a `BREAKING CHANGE:` footer.
 
 ## License
 
-By contributing to usdb_downloader, you agree that your contributions will be licensed under
-the [BSD-3-Clause License](LICENSE).
+By contributing to usdb_downloader, you agree that your contributions will be
+licensed under the [BSD-3-Clause License](LICENSE).
+
+## Releases (maintainers)
+
+1. Update the version in `pyproject.toml` and `src/usdb_downloader/__init__.py`.
+   Run `uv lock`, add the changes to [CHANGELOG.md](CHANGELOG.md) and commit.
+2. Push a tag that matches the version, such as `v2.3.0`. GitHub builds and
+   tests the Windows and Mac archives. If both pass, it creates a draft
+   release with both files.
+3. Make sure you can provide the source code that the bundled licenses
+   require, including for [FFmpeg](https://ffmpeg.org/legal.html) and its
+   libraries.
+4. On GitHub, open the draft under **Releases**, edit the notes and publish it.
+
+To test the builds without a release, open **Actions → Release → Run
+workflow** on GitHub and download the archives from the run's **Artifacts**.
+
+On an Apple Silicon Mac or Windows x64, run `make portable` to build and
+test the archive locally. The script needs `sh` and `uv`. On Windows,
+you can also run `sh scripts/build_portable.sh` from Git Bash.
+The tested archive appears in `dist/`.
+
+When you change the bundled FFmpeg, also update the library licenses in
+`scripts/ffmpeg-notices.txt`.
