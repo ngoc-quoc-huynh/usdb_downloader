@@ -455,12 +455,10 @@ async def test_partial_failure_preserves_previous_song(
     assert song_run.video_path.read_bytes() == b"video-dQw4w9WgXcQ"
     assert song_run.text_path.read_bytes() == old_text
     assert song_run.cover_path.read_bytes() == b"existing cover"
-    assert (
-        media_pair.cached_audio(
-            song_run.base, YoutubeDownloader.media_settings("dQw4w9WgXcQ")
-        )
-        == song_run.audio_path
+    record = media_pair.verified_pair(
+        song_run.base, YoutubeDownloader.media_settings("dQw4w9WgXcQ")
     )
+    assert record and record.audio == song_run.audio_path
     assert song_run.console.print_search_cover.call_count == 1
     song_run.console.print_summary.assert_called_with(
         processed=0,

@@ -3,7 +3,9 @@
 import re
 import shutil
 import subprocess
-from typing import TYPE_CHECKING, Any
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from mutagen import MutagenError
 from mutagen.id3 import TXXX
@@ -16,6 +18,7 @@ from usdb_downloader.portable import tool
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+    from typing import IO
 
 _GAIN = "replaygain_track_gain"
 _PEAK = "replaygain_track_peak"
@@ -26,8 +29,33 @@ class ReplayGainError(Exception):
     """Audio could not be measured or safely tagged."""
 
 
+def supports(audio: Path) -> bool:
+    return audio.suffix.lower() in (".m4a", ".mp3")
+
+
+def _stderr_tail(stream: IO[bytes]) -> bytes:
+    # Drain even very long lines, retaining only the final two blocks.
+    return b"".join(deque(iter(lambda: stream.read(4096), b""), maxlen=2))
+
+
+def _run_meter(command: list[str]) -> bytes:
+    with (
+        subprocess.Popen(command, stderr=subprocess.PIPE) as process,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        assert process.stderr is not None
+        tail = pool.submit(_stderr_tail, process.stderr)
+        try:
+            if process.wait(timeout=300):
+                raise ReplayGainError
+        finally:
+            if process.poll() is None:
+                process.kill()
+        return tail.result()
+
+
 def _measure(audio: Path) -> tuple[str, str]:
-    result = subprocess.run(
+    diagnostics = _run_meter(
         [
             tool("ffmpeg"),
             "-nostdin",
@@ -50,13 +78,10 @@ def _measure(audio: Path) -> tuple[str, str]:
             "-f",
             "null",
             "-",
-        ],
-        stderr=subprocess.PIPE,
-        check=True,
-        timeout=300,
+        ]
     )
     # Read only the final filter summary, never a field from input metadata.
-    _, marker, summary = result.stderr.rpartition(b"Summary:")
+    _, marker, summary = diagnostics.rpartition(b"Summary:")
     integrated = re.search(rb"Integrated loudness:\s+I:\s+(-?[\d.]+) LUFS", summary)
     peaks = re.findall(rb"(?:Sample|True) peak:\s+Peak:\s+(-?[\d.]+) dBFS", summary)
     if not marker or not integrated or len(peaks) != 2:
@@ -107,12 +132,24 @@ def _track_keys(tags: Any, prefix: str) -> list[str]:
     ]
 
 
-def has_tags(audio: Path) -> bool:
+class TrackTags(NamedTuple):
+    tags: Any
+    atoms: Any
+    prefix: str
+    keys: list[str]
+    gain: str | None
+
+    @property
+    def ready(self) -> bool:
+        return self.gain is not None and _visible(self.atoms)
+
+
+def inspect(audio: Path) -> TrackTags:
     try:
         tags, atoms = audio_tags.read(audio)
         prefix = _ITUNES if atoms is not None else "TXXX:"
         keys = _track_keys(tags, prefix)
-        return _visible(atoms) and _valid_gain(tags, keys, prefix) is not None
+        return TrackTags(tags, atoms, prefix, keys, _valid_gain(tags, keys, prefix))
     except (MutagenError, ValueError) as error:
         raise ReplayGainError from error
 
@@ -174,21 +211,22 @@ def _save_id3(tags: Any, staged: Path) -> None:
 
 
 def stage(
-    audio: Path, directory: Path, *, on_analyze: Callable[[], None] | None = None
+    audio: Path,
+    directory: Path,
+    *,
+    metadata: TrackTags | None = None,
+    on_analyze: Callable[[], None] | None = None,
 ) -> tuple[Path, str | None]:
     """Return the audio path and newly staged gain, or None for existing tags."""
-    if audio.suffix.lower() not in (".m4a", ".mp3") or not audio.is_file(
-        follow_symlinks=False
-    ):
+    if not supports(audio) or not audio.is_file(follow_symlinks=False):
         raise ReplayGainError
     try:
-        tags, atoms = audio_tags.read(audio)
-        prefix = _ITUNES if atoms is not None else "TXXX:"
-        keys = _track_keys(tags, prefix)
+        metadata = metadata or inspect(audio)
+        if metadata.ready:
+            return audio, None
+        tags, atoms, prefix, keys, existing = metadata
         staged = directory / audio.name
-        if existing := _valid_gain(tags, keys, prefix):
-            if _visible(atoms):
-                return audio, None
+        if existing is not None:
             if staged != audio:
                 shutil.copy(audio, staged)
             _move_metadata_after_track(staged)

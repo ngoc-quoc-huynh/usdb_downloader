@@ -3,7 +3,8 @@ import json
 import math
 import shutil
 import subprocess
-from io import StringIO
+import zlib
+from io import BytesIO, StringIO
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -140,7 +141,7 @@ def test_m4a_without_original_metadata_is_visible_to_ffmpeg(
         )
     original = audio.read_bytes()
     before = _probe(audio)
-    assert not replaygain.has_tags(audio)
+    assert not replaygain.inspect(audio).ready
     directory = tmp_path / "stage"
     directory.mkdir()
     tagged, gain = replaygain.stage(audio, directory)
@@ -151,7 +152,7 @@ def test_m4a_without_original_metadata_is_visible_to_ffmpeg(
     assert float(after["format"]["tags"]["replaygain_track_peak"]) > 0
     if previously_tagged:
         assert gain == "-3.50 dB"
-    assert replaygain.has_tags(tagged)
+    assert replaygain.inspect(tagged).ready
     assert replaygain.stage(tagged, tmp_path) == (tagged, None)
 
 
@@ -258,6 +259,37 @@ def test_oversized_metadata_rejected_before_loading_artwork(
     with pytest.raises(replaygain.ReplayGainError):
         replaygain.stage(audio, tmp_path)
     assert audio.read_bytes() == original
+
+
+def test_meter_keeps_only_the_end_of_long_diagnostics() -> None:
+    stream = BytesIO(b"x" * 100_000 + b"Summary: final")
+    tail = replaygain._stderr_tail(stream)
+    assert len(tail) <= 8192
+    assert tail.endswith(b"Summary: final")
+
+
+@pytest.mark.parametrize(("version", "flags"), [(3, 0x80), (4, 0x09)])
+def test_compressed_id3_frames_are_rejected_before_expansion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: int, flags: int
+) -> None:
+    audio = tmp_path / "compressed.mp3"
+    payload = (64).to_bytes(4) + zlib.compress(bytes(64))
+    frame = b"TIT2" + len(payload).to_bytes(4) + flags.to_bytes(2) + payload
+    header = b"ID3" + bytes([version, 0, 0]) + len(frame).to_bytes(4)
+    audio.write_bytes(header + frame)
+    monkeypatch.setattr(zlib, "decompress", MagicMock(side_effect=AssertionError))
+
+    with pytest.raises(audio_tags.MutagenError, match="Compressed ID3"):
+        audio_tags.read(audio)
+
+
+def test_oversized_extended_id3_header_rejected(tmp_path: Path) -> None:
+    audio = tmp_path / "extended.mp3"
+    # A corrupt ID3v2.3 extended header must be rejected before the large read.
+    size = (audio_tags.MAX_TAG_BYTES + 1).to_bytes(4)
+    audio.write_bytes(b"ID3\x03\x00\x40\0\0\0\x04" + size)
+    with pytest.raises(audio_tags.MutagenError, match="Oversized metadata read"):
+        audio_tags.read(audio)
 
 
 @pytest.mark.parametrize("ext", [".m4a", ".mp3"])
@@ -376,7 +408,8 @@ async def test_normalize_once_and_reuse_pair(
     monkeypatch.setattr(replaygain, "_measure", measure)
     await app.run()
     audio = base.with_suffix(ext)
-    assert media_pair.cached_audio(base, settings) == audio
+    record = media_pair.verified_pair(base, settings)
+    assert record and record.audio == audio
     probe = _probe(audio)
     gain = probe["format"]["tags"]["replaygain_track_gain"]
     image = base.with_suffix(".png").read_bytes()

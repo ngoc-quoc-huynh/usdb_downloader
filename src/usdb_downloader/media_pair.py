@@ -60,11 +60,6 @@ def verified_pair(base: Path, settings: bytes | None = None) -> Record | None:
     return None
 
 
-def cached_audio(base: Path, settings: bytes) -> Path | None:
-    record = verified_pair(base, settings)
-    return record.audio if record else None
-
-
 def _write_record(audio: Path, key: str, video_hash: str) -> Path:
     record = audio.parent / _RECORD
     record.write_text(

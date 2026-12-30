@@ -93,16 +93,14 @@ def _decode(path: Path, stream: str) -> bool:
 
 
 def _tag_warnings(audio: Path) -> list[str]:
-    warnings: list[str] = []
-    if audio.suffix.lower() not in (".mp3", ".m4a"):
-        warnings.append("ReplayGain unchecked for this format")
-    else:
-        try:
-            if not replaygain.has_tags(audio):
-                warnings.append("Missing or invalid ReplayGain tags")
-        except replaygain.ReplayGainError:
-            warnings.append("Unreadable ReplayGain tags")
-    return warnings
+    if not replaygain.supports(audio):
+        return ["ReplayGain unchecked for this format"]
+    try:
+        if not replaygain.inspect(audio).ready:
+            return ["Missing or invalid ReplayGain tags"]
+    except replaygain.ReplayGainError:
+        return ["Unreadable ReplayGain tags"]
+    return []
 
 
 def _check(
@@ -135,16 +133,17 @@ def _check(
 
 
 def _normalize(audio: Path, main_audio: Path) -> str | None:
-    if audio.suffix.lower() not in (".mp3", ".m4a"):
+    if not replaygain.supports(audio):
         raise ValueError("Only MP3 and M4A support offline tagging")
-    if replaygain.has_tags(audio):
-        return None
     before = audio.stat(follow_symlinks=False)
+    metadata = replaygain.inspect(audio)
+    if metadata.ready:
+        return None
     # A downloader record covers the main audio and video only. Verify it
     # before editing a separate backing track, but don't replace its hash.
     record = media_pair.offline_record(main_audio)
     with TemporaryDirectory(dir=audio.parent) as directory:
-        staged, gain = replaygain.stage(audio, Path(directory))
+        staged, gain = replaygain.stage(audio, Path(directory), metadata=metadata)
         if gain is None:
             return None
         after = audio.stat(follow_symlinks=False)
@@ -161,40 +160,40 @@ def _normalize(audio: Path, main_audio: Path) -> str | None:
     return gain
 
 
-def run(
-    root: Path, console: Console, *, normalize: bool = False, deep: bool = False
-) -> int:
-    if not root.is_dir() or root.is_symlink() or root.is_junction():
-        console.print_failure("Missing or unsafe output directory")
-        return 1
-    program = "ffmpeg" if deep or normalize else "ffprobe"
-    if not shutil.which(tool(program)):
-        console.print_failure(f"{program} not installed")
-        return 1
-    passed = warnings = failed = 0
+class _Scan:
+    def __init__(self, root: Path, console: Console, normalize: bool) -> None:
+        self.root = root
+        self.console = console
+        self.normalize = normalize
+        self.passed = self.warnings = self.failed = 0
+        self.seen: set[Path] = set()
+        self.first_use: dict[tuple[int, int], str] = {}
 
-    def decode(path: Path, stream: str) -> bool | None:
-        label = path.relative_to(root)
-        with console.print_song_step_spinner(f"Decoding {label}"):
+    def fail(self, label: str, reason: str) -> None:
+        self.failed += 1
+        self.console.library_issue(label, reason)
+
+    def inaccessible(self, error: OSError) -> None:
+        self.fail(error.filename or str(self.root), "Cannot read directory")
+
+    def decode(self, path: Path, stream: str) -> bool | None:
+        label = path.relative_to(self.root)
+        with self.console.print_song_step_spinner(f"Decoding {label}"):
             try:
                 return _decode(path, stream)
             except subprocess.TimeoutExpired:
                 # Cache timeouts too, so another chart won't retry a long decode.
                 return None
 
-    def inaccessible(error: OSError) -> None:
-        nonlocal failed
-        failed += 1
-        console.library_issue(error.filename or str(root), "Cannot read directory")
-
-    def normalize_track(track: Path, main_audio: Path, label: str) -> None:
-        nonlocal passed, failed
+    def normalize_track(self, track: Path, main_audio: Path, label: str) -> None:
         # Atomic replacement changes the inode, so deduplicate by filename.
-        if track in seen:
+        if track in self.seen:
             return
-        seen.add(track)
+        self.seen.add(track)
         try:
-            with console.print_song_step_spinner(f"Checking ReplayGain for {label}"):
+            with self.console.print_song_step_spinner(
+                f"Checking ReplayGain for {label}"
+            ):
                 gain = _normalize(track, main_audio)
         except replaygain.ReplayGainError:
             reason = "Could not measure or tag audio for ReplayGain"
@@ -208,64 +207,78 @@ def run(
                 if gain
                 else "ReplayGain already present"
             )
-            console.print_song_step(f"{label} — {status}")
-            passed += 1
+            self.console.print_song_step(f"{label} — {status}")
+            self.passed += 1
             return
-        failed += 1
-        console.library_issue(label, reason)
+        self.fail(label, reason)
 
-    for directory, dirs, files in root.walk(on_error=inaccessible):
+    def process_song(
+        self, source: Path, inspect: Callable[[Path, str], bool | None]
+    ) -> None:
+        label = str(source.relative_to(self.root))
+        try:
+            if not source.is_file(follow_symlinks=False):
+                raise ValueError("Unsafe song file")
+            headers = Parser.local_headers(source)
+            if headers is None:
+                return
+            audio = _media(source.parent, Parser.local_audio(headers), "audio")
+            if self.normalize:
+                self.normalize_track(audio, audio, label)
+                if backing := headers.get("INSTRUMENTAL"):
+                    track = _media(source.parent, backing, "instrumental")
+                    self.normalize_track(track, audio, f"{label} (instrumental)")
+                return
+
+            issues = _check(audio, headers, inspect)
+            info = audio.stat()
+            first = self.first_use.setdefault((info.st_dev, info.st_ino), source.name)
+            if first != source.name:
+                issues.append(f"Shares audio with {first}")
+        except UnicodeError:
+            self.fail(label, "Song header is not UTF-8")
+        except ValueError as error:
+            self.fail(label, str(error))
+        except subprocess.TimeoutExpired:
+            self.fail(label, "Timed out checking audio")
+        except OSError:
+            self.fail(label, "Could not read song or inspect media")
+        else:
+            if issues:
+                self.warnings += 1
+                self.console.library_issue(label, ", ".join(issues), warning=True)
+            else:
+                self.passed += 1
+
+
+def run(
+    root: Path, console: Console, *, normalize: bool = False, deep: bool = False
+) -> int:
+    if not root.is_dir() or root.is_symlink() or root.is_junction():
+        console.print_failure("Missing or unsafe output directory")
+        return 1
+    program = "ffmpeg" if deep or normalize else "ffprobe"
+    if not shutil.which(tool(program)):
+        console.print_failure(f"{program} not installed")
+        return 1
+
+    scan = _Scan(root, console, normalize)
+    for directory, dirs, files in root.walk(on_error=scan.inaccessible):
         # Duets and alternate charts often share media in the same folder.
-        inspect = cache(decode) if deep else _probe
-        seen: set[Path] = set()
-        first_use: dict[tuple[int, int], str] = {}
+        inspect = cache(scan.decode) if deep else _probe
+        scan.seen.clear()
+        scan.first_use.clear()
         dirs[:] = [
             d
             for d in dirs
             if not d.startswith(".") and not (directory / d).is_junction()
         ]
         for name in sorted(files):
-            if not name.lower().endswith(".txt"):
-                continue
-            source = directory / name
-            label = str(source.relative_to(root))
-            try:
-                if not source.is_file(follow_symlinks=False):
-                    raise ValueError("Unsafe song file")
-                headers = Parser.local_headers(source)
-                if headers is None:
-                    continue
-                audio = _media(directory, Parser.local_audio(headers), "audio")
-                if normalize:
-                    normalize_track(audio, audio, label)
-                    if backing := headers.get("INSTRUMENTAL"):
-                        track = _media(directory, backing, "instrumental")
-                        normalize_track(track, audio, f"{label} (instrumental)")
-                    continue
-                issues = _check(audio, headers, inspect)
-                info = audio.stat()
-                first = first_use.setdefault((info.st_dev, info.st_ino), name)
-                if first != name:
-                    issues.append(f"Shares audio with {first}")
-            except UnicodeError:
-                reason = "Song header is not UTF-8"
-            except ValueError as error:
-                reason = str(error)
-            except subprocess.TimeoutExpired:
-                reason = "Timed out checking audio"
-            except OSError:
-                reason = "Could not read song or inspect media"
-            else:
-                if issues:
-                    warnings += 1
-                    console.library_issue(label, ", ".join(issues), warning=True)
-                else:
-                    passed += 1
-                continue
-            failed += 1
-            console.library_issue(label, reason)
-    if not (passed or warnings or failed):
+            if name.lower().endswith(".txt"):
+                scan.process_song(directory / name, inspect)
+
+    if not (scan.passed or scan.warnings or scan.failed):
         console.print_failure("No UltraStar songs found")
         return 1
-    console.library_summary(passed, warnings, failed)
-    return int(failed > 0)
+    console.library_summary(scan.passed, scan.warnings, scan.failed)
+    return int(scan.failed > 0)

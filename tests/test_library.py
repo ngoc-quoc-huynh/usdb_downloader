@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from usdb_downloader import library, main, media_pair, replaygain
+from usdb_downloader import audio_tags, library, main, media_pair, replaygain
 from usdb_downloader.console import Console
 
 if TYPE_CHECKING:
@@ -122,6 +122,26 @@ def test_older_video_formats_are_supported(tmp_path: Path, name: str) -> None:
     assert library._decode(video, "V:0")
 
 
+def test_normalization_skips_oversized_index_and_continues(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    large = tmp_path / "large.m4a"
+    good = tmp_path / "next.mp3"
+    for track in (large, good):
+        _tone(track)
+        track.with_suffix(".txt").write_text(f"#MP3:{track.name}\n")
+    before = large.read_bytes()
+    # Exercise the MP4 index limit with a small file.
+    monkeypatch.setattr(audio_tags._TagReader, "_remaining", 16)
+
+    with patch.object(replaygain, "_measure", wraps=replaygain._measure) as measure:
+        assert library.run(tmp_path, Console(True), normalize=True) == 1
+        measure.assert_called_once_with(good)
+    assert large.read_bytes() == before
+    assert replaygain.inspect(good).ready
+    assert "Passed: 1  ·  Warnings: 0  ·  Failed: 1" in capsys.readouterr().out
+
+
 def test_deep_check_catches_damaged_aac_frames(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -194,7 +214,7 @@ def test_offline_commands_accept_colons_in_local_filenames(tmp_path: Path) -> No
     _tone(audio)
     audio.with_suffix(".txt").write_text(f"#MP3:{audio.name}\n")
     assert library.run(tmp_path, Console(True), normalize=True) == 0
-    assert replaygain.has_tags(audio)
+    assert replaygain.inspect(audio).ready
     assert library.run(tmp_path, Console(True)) == 0
 
 
@@ -219,7 +239,7 @@ def test_instrumental_is_checked_and_tagged_once_beside_cached_main_track(
     before = {p: p.read_bytes() for p in folder.iterdir() if p != backing}
     with patch.object(replaygain, "_measure", wraps=replaygain._measure) as measure:
         assert library.run(folder, Console(True), normalize=True) == 0
-        assert replaygain.has_tags(backing)
+        assert replaygain.inspect(backing).ready
         assert library.run(folder, Console(True), normalize=True) == 0
         measure.assert_called_once_with(backing)
     assert all(p.read_bytes() == data for p, data in before.items())
@@ -237,7 +257,7 @@ def test_optional_media_problems_warn_without_failing_the_song(
             "_probe",
             side_effect=[True, subprocess.TimeoutExpired("ffprobe", 15)],
         ),
-        patch.object(replaygain, "has_tags", side_effect=replaygain.ReplayGainError),
+        patch.object(replaygain, "inspect", side_effect=replaygain.ReplayGainError),
     ):
         assert library.run(tmp_path, Console(True)) == 0
     result = capsys.readouterr().out
@@ -257,8 +277,10 @@ def test_offline_tagging_reuses_shared_track_and_never_creates_a_cache(
     for name in ("Duet", "Solo"):
         (tmp_path / f"{name}.txt").write_text("#MP3:shared.mp3\n")
     with patch.object(replaygain, "_measure", wraps=replaygain._measure) as measure:
-        _run_offline("--normalize-only", "-o", ".")
-        assert replaygain.has_tags(audio)
+        with patch.object(audio_tags, "read", wraps=audio_tags.read) as read:
+            _run_offline("--normalize-only", "-o", ".")
+            read.assert_called_once_with(audio.relative_to(tmp_path))
+        assert replaygain.inspect(audio).ready
         tagged = audio.read_bytes()
         _run_offline("--normalize-only", "-o", ".")
         assert audio.read_bytes() == tagged
@@ -277,7 +299,7 @@ def test_shared_audio_warning_stays_local_to_the_song_folder(
     (tmp_path / "One" / "Solo.txt").write_text("#MP3:song.mp3")
     with (
         patch.object(library, "_probe", return_value=True),
-        patch.object(replaygain, "has_tags", return_value=True),
+        patch.object(replaygain, "inspect"),
     ):
         assert library.run(tmp_path, Console(True)) == 0
     result = capsys.readouterr().out
@@ -308,7 +330,5 @@ def test_offline_cache_requires_verified_media(tmp_path: Path, damaged: bool) ->
             "track.m4a",
             ".usdb-media.sha256",
         }
-        assert (
-            media_pair.cached_audio(folder / "track", b"settings")
-            == folder / "track.m4a"
-        )
+        record = media_pair.verified_pair(folder / "track", b"settings")
+        assert record and record.audio == folder / "track.m4a"
