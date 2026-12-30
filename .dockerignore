@@ -50,5 +50,6 @@ songs/input
 songs/output
 
 # Development
-.tool-versions
+mise.toml
+mise.lock
 Makefile

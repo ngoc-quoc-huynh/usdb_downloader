@@ -1,0 +1,20 @@
+min_version = "2026.11.15"
+
+[settings]
+lockfile_platforms = ["macos-arm64", "linux-x64", "windows-x64"]
+
+[tool_config]
+locked = true
+
+[tools]
+python = "3.15.3"
+uv = "0.14.0"
+
+# The conda-forge build that `ffmpeg` installs encodes HEVC slowly on Macs.
+[tools."github:jellyfin/jellyfin-ffmpeg"]
+version = "8.1.4-1"
+
+[tools."github:jellyfin/jellyfin-ffmpeg".platforms]
+macos-arm64 = { asset_pattern = "*_portable_macarm64-gpl.tar.xz" }
+linux-x64 = { asset_pattern = "*_portable_linux64-gpl.tar.xz" }
+windows-x64 = { asset_pattern = "*_portable_win64-clang-gpl.zip" }

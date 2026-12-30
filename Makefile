@@ -1,23 +1,15 @@
-.PHONY: check_style fix_style run run_in_docker test portable
+.PHONY: check check_style fix_style test run run_in_docker portable
 
-
-_check_pyright:
-	uv run pyright src/ tests/
-
-_check_format:
-	uv run ruff format src/ tests/
-
-_check_lint:
-	uv run ruff check src/ tests/
-
-_fix_lint:
-	uv run ruff check src/ tests/ --fix
+check: check_style test
 
 check_style:
-	$(MAKE) -j2 _check_pyright _check_format _check_lint
+	uv run ruff format src/ tests/ scripts/ --check
+	uv run ruff check src/ tests/ scripts/
+	uv run pyright src/ tests/ scripts/
 
 fix_style:
-	$(MAKE) -j2 _check_pyright _check_format _fix_lint
+	uv run ruff check src/ tests/ scripts/ --fix
+	uv run ruff format src/ tests/ scripts/
 
 run:
 	uv run usdb-downloader
