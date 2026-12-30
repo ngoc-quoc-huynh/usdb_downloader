@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2026-12-30
+
+### Changed
+
+- Temporary download failures are retried up to twice. Downloads fail if any fragments are missing.
+- Results for song downloads, library checks and updates are easier to read.
+- Song files must now be regular files up to 8 MiB. Symbolic links are rejected.
+
+### Added
+
+- Ready-to-run downloads for Windows x64 and Apple Silicon Macs, with FFmpeg and Deno included. The Windows installer makes `usdb-downloader` available in every new terminal.
+- New downloads get ReplayGain tags for more consistent playback volume. `--normalize-only` adds these tags to existing songs, including instrumental tracks. Enable ReplayGain in UltraStar Deluxe to use them.
+- `--check` finds missing or broken audio and video without changing the library. Add `--deep` to decode all audio and video. Both modes check covers for missing or empty files only.
+- `-i` and `-o` set the input and output folders.
+- Cover art is now taken from an image beside the song file or from the audio, if available.
+- The tool now checks for updates when you download songs. Use `--update` to check right away. The Windows and Mac downloads can install updates and keep the previous version for rollback.
+- A warning when two songs use the same YouTube video.
+
 ## [2.2.0] - 2026-12-24
 
 ### Changed
