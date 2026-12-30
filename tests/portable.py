@@ -53,6 +53,8 @@ def check_macos(runtime: Path) -> None:
     for folder, _, names in runtime.walk():
         for name in names:
             file = folder / name
+            if file.is_symlink():
+                continue  # walk() lists links to folders as files.
             with file.open("rb") as stream:
                 if stream.read(4) in magic:
                     binaries.append(file)
