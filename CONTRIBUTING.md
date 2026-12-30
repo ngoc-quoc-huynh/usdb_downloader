@@ -79,7 +79,7 @@ To test the builds without a release, open **Actions → Release → Run
 workflow** on GitHub and download the files from the run's **Artifacts**.
 
 On an Apple Silicon Mac or Windows x64, run `make portable` to build and
-test the download locally. The script needs `sh` and `uv`. On Windows,
+test the download locally. The script needs `sh` and the mise tools. On Windows,
 it also needs [Inno Setup 6](https://jrsoftware.org/isinfo.php), and you
 can run `sh scripts/build_portable.sh` from Git Bash.
 The tested file appears in `dist/`. Only CI tests a full Windows install

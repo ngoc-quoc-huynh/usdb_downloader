@@ -27,11 +27,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
+      - name: Install tools
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           version: "2026.12.17"
-          install_args: "uv"
+          install_args: "python uv"
 
       - name: Build and test the download
         shell: bash
@@ -41,7 +41,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          uv run --isolated --locked --no-dev --python 3.15 \
+          uv run --isolated --locked --no-dev \
             python tests/installer.py dist/${{ matrix.file }}
 
       - name: Save the download
