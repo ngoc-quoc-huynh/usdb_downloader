@@ -4,16 +4,16 @@ import os
 import shutil
 import subprocess
 from functools import cache
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from usdb_downloader import media_pair, replaygain
 from usdb_downloader.parser import Parser
 from usdb_downloader.portable import tool
+from usdb_downloader.staging import staging_directory
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
     from usdb_downloader.console import Console
 
@@ -142,8 +142,8 @@ def _normalize(audio: Path, main_audio: Path) -> str | None:
     # A downloader record covers the main audio and video only. Verify it
     # before editing a separate backing track, but don't replace its hash.
     record = media_pair.offline_record(main_audio)
-    with TemporaryDirectory(dir=audio.parent) as directory:
-        staged, gain = replaygain.stage(audio, Path(directory), metadata=metadata)
+    with staging_directory(audio.parent) as directory:
+        staged, gain = replaygain.stage(audio, directory, metadata=metadata)
         if gain is None:
             return None
         after = audio.stat(follow_symlinks=False)

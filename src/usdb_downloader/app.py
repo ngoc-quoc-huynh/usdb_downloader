@@ -5,11 +5,11 @@ import errno
 import logging
 import urllib.parse
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from usdb_downloader import cover, media_pair, replaygain, updates
 from usdb_downloader.parser import Parser, SongInputError, SongReadError
+from usdb_downloader.staging import staging_directory
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
     YoutubeDownloaderException,
@@ -140,8 +140,8 @@ class App:
         settings = self._youtube_downloader.media_settings(video_id)
         cached = await asyncio.to_thread(media_pair.verified_pair, base, settings)
         base.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=base.parent) as directory:
-            staged = Path(directory) / base.name
+        with staging_directory(base.parent) as directory:
+            staged = directory / base.name
             if cached:
                 self._console.print_song_step("Reusing verified audio and video")
                 with self._console.print_song_step_spinner(
