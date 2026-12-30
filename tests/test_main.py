@@ -1,8 +1,10 @@
 import sys
+from io import StringIO
 from pathlib import Path
 from unittest.mock import ANY, AsyncMock, patch
 
 import pytest
+from rich.console import Console as RichConsole
 
 from usdb_downloader import main, updates
 
@@ -102,3 +104,68 @@ def test_update_requires_interactive_consent(
         update.assert_called_once_with(release)
     else:
         update.assert_not_called()
+
+
+_RELEASE = updates.Release("v99.0.0", "sha256:" + "1" * 64)
+
+
+def _update_output(*, latest: object, install: object = None) -> list[str]:
+    output = StringIO()
+    console = main.Console(enabled=True)
+    console._console = RichConsole(
+        file=output,
+        force_terminal=True,
+        force_interactive=True,
+        color_system="standard",
+        no_color=False,
+        width=100,
+    )
+    with (
+        patch.object(main, "_app_version", "2.0.0"),
+        patch.object(updates, "latest", side_effect=[latest]),
+        patch.object(updates, "install", side_effect=[install]),
+        patch.object(sys.stdin, "isatty", return_value=True),
+        patch("rich.console.Console.input", return_value="y"),
+    ):
+        main._update(console)
+    return output.getvalue().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("install", "result"),
+    [
+        (None, "\x1b[32m✓ Updated to v99.0.0. Ready for your next run.\x1b[0m"),
+        (updates.UpdateError("Bad [bold]."), "\x1b[31m✗ Bad [bold].\x1b[0m"),
+        (
+            OSError("private"),
+            "\x1b[31m✗ Update failed. Check your connection and folder access.\x1b[0m",
+        ),
+    ],
+    ids=["success", "rejected", "unexpected"],
+)
+def test_update_steps_look_like_song_steps(install: object, result: str) -> None:
+    assert _update_output(latest=_RELEASE, install=install)[-2:] == [
+        "  ├─ Downloading and verifying the update…",
+        f"  └─ {result}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("latest", "result"),
+    [
+        (None, "\x1b[32m✓ USDB Downloader v2.0.0 is up to date.\x1b[0m"),
+        (updates.UpdateError("No release."), "\x1b[31m✗ No release.\x1b[0m"),
+    ],
+    ids=["current", "failed"],
+)
+def test_update_check_result_has_no_tree_without_steps(
+    latest: object, result: str
+) -> None:
+    assert _update_output(latest=latest) == ["Checking for updates…", result]
+
+
+@pytest.mark.parametrize("digest", [_RELEASE.digest, None], ids=["portable", "source"])
+def test_every_installation_gets_the_same_update_heading(digest: str | None) -> None:
+    lines = _update_output(latest=updates.Release("v99.0.0", digest))
+    assert lines[1] == "\x1b[1;36mUpdate available · v2.0.0 → v99.0.0\x1b[0m"
+    assert _RELEASE.url in lines[2]

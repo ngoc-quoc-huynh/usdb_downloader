@@ -131,7 +131,7 @@ async def test_verbose_download_logs_replaygain_failure(
     )
     await app.run()
     assert sample_file.name in caplog.text
-    assert "Could not measure or tag audio for ReplayGain" in caplog.text
+    assert "Could not add volume tags (ReplayGain)" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -199,9 +199,8 @@ async def test_shared_video_warns_but_processes_both_songs(
     app._youtube_downloader.download_audio = AsyncMock(side_effect=write_audio)
     app._youtube_downloader.download_video = AsyncMock(side_effect=write_video)
     await app.run()
-    mock_console.library_issue.assert_called_once()
-    assert mock_console.library_issue.call_args.kwargs["warning"] is True
-    name, reason = mock_console.library_issue.call_args.args
+    mock_console.print_warning.assert_called_once()
+    name, reason = mock_console.print_warning.call_args.args
     assert "dQw4w9WgXcQ" in reason
     assert {name, reason.split()[-1]} == {"Solo.txt", "Duet.txt"}
     mock_console.print_summary.assert_called_once_with(

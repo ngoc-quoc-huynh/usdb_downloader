@@ -34,10 +34,10 @@ def _media(directory: Path, name: str, kind: str) -> Path:
         or any(c in name for c in "/\\\0")
         or (os.name == "nt" and ":" in name)
     ):
-        raise ValueError(f"Unsafe or unsupported {kind} path")
+        raise ValueError(f"{kind.title()} must be a plain file name in the song folder")
     path = directory / name
     if not path.is_file(follow_symlinks=False) or not path.stat().st_size:
-        raise ValueError(f"Missing, empty or unsafe {kind} file")
+        raise ValueError(f"{kind.title()} file is missing, empty or not a regular file")
     return path
 
 
@@ -97,7 +97,9 @@ def _tag_warnings(audio: Path) -> list[str]:
         return ["ReplayGain unchecked for this format"]
     try:
         if not replaygain.inspect(audio).ready:
-            return ["Missing or invalid ReplayGain tags"]
+            return [
+                "No valid volume tags (ReplayGain). Run --normalize-only to add them"
+            ]
     except replaygain.ReplayGainError:
         return ["Unreadable ReplayGain tags"]
     return []
@@ -168,13 +170,20 @@ class _Scan:
         self.passed = self.warnings = self.failed = 0
         self.seen: set[Path] = set()
         self.first_use: dict[tuple[int, int], str] = {}
+        self.results: list[tuple[str, str]] = []
 
-    def fail(self, label: str, reason: str) -> None:
+    def fail(self, reason: str) -> None:
         self.failed += 1
-        self.console.library_issue(label, reason)
+        self.results.append(("failed", reason))
+
+    def report(self, label: str) -> None:
+        if self.results:
+            self.console.library_song(label, self.results)
+            self.results.clear()
 
     def inaccessible(self, error: OSError) -> None:
-        self.fail(error.filename or str(self.root), "Cannot read directory")
+        self.fail("Cannot read directory")
+        self.report(error.filename or str(self.root))
 
     def decode(self, path: Path, stream: str) -> bool | None:
         label = path.relative_to(self.root)
@@ -190,13 +199,14 @@ class _Scan:
         if track in self.seen:
             return
         self.seen.add(track)
+        prefix = "" if track == main_audio else "Instrumental: "
         try:
             with self.console.print_song_step_spinner(
                 f"Checking ReplayGain for {label}"
             ):
                 gain = _normalize(track, main_audio)
         except replaygain.ReplayGainError:
-            reason = "Could not measure or tag audio for ReplayGain"
+            reason = "Could not add volume tags (ReplayGain)"
         except ValueError as error:
             reason = str(error)
         except OSError:
@@ -207,10 +217,10 @@ class _Scan:
                 if gain
                 else "ReplayGain already present"
             )
-            self.console.print_song_step(f"{label} — {status}")
+            self.results.append(("passed", prefix + status))
             self.passed += 1
             return
-        self.fail(label, reason)
+        self.fail(prefix + reason)
 
     def process_song(
         self, source: Path, inspect: Callable[[Path, str], bool | None]
@@ -218,7 +228,7 @@ class _Scan:
         label = str(source.relative_to(self.root))
         try:
             if not source.is_file(follow_symlinks=False):
-                raise ValueError("Unsafe song file")
+                raise ValueError("Song file is a link or not a regular file")
             headers = Parser.local_headers(source)
             if headers is None:
                 return
@@ -234,28 +244,31 @@ class _Scan:
             info = audio.stat()
             first = self.first_use.setdefault((info.st_dev, info.st_ino), source.name)
             if first != source.name:
-                issues.append(f"Shares audio with {first}")
+                issues.append(f"Uses the same audio file as {first}")
         except UnicodeError:
-            self.fail(label, "Song header is not UTF-8")
+            self.fail("Song header is not UTF-8")
         except ValueError as error:
-            self.fail(label, str(error))
+            self.fail(str(error))
         except subprocess.TimeoutExpired:
-            self.fail(label, "Timed out checking audio")
+            self.fail("Timed out checking audio")
         except OSError:
-            self.fail(label, "Could not read song or inspect media")
+            self.fail("Could not read song or inspect media")
         else:
             if issues:
                 self.warnings += 1
-                self.console.library_issue(label, ", ".join(issues), warning=True)
+                self.results.extend(("warning", issue) for issue in issues)
             else:
                 self.passed += 1
+        finally:
+            # An interrupt must not hide tracks that were already tagged.
+            self.report(label)
 
 
 def run(
     root: Path, console: Console, *, normalize: bool = False, deep: bool = False
 ) -> int:
     if not root.is_dir() or root.is_symlink() or root.is_junction():
-        console.print_failure("Missing or unsafe output directory")
+        console.print_failure("Output directory is missing, a file or a link")
         return 1
     program = "ffmpeg" if deep or normalize else "ffprobe"
     if not shutil.which(tool(program)):
@@ -278,7 +291,9 @@ def run(
                 scan.process_song(directory / name, inspect)
 
     if not (scan.passed or scan.warnings or scan.failed):
-        console.print_failure("No UltraStar songs found")
+        console.print_failure(
+            "No UltraStar songs found. Use -o to choose your song library."
+        )
         return 1
     console.library_summary(scan.passed, scan.warnings, scan.failed)
     return int(scan.failed > 0)

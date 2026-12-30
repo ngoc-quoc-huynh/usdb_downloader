@@ -24,6 +24,10 @@ def _run_offline(*args: str) -> None:
     assert result.value.code == 0
 
 
+def _summary(output: str) -> list[str]:
+    return [line.strip() for line in output.split("Summary:\n")[1].splitlines()]
+
+
 def _tone(path: Path) -> None:
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("FFmpeg and ffprobe required")
@@ -61,8 +65,8 @@ def test_check_reads_local_headers_without_writes_or_downloads(
     before = {p: p.stat().st_mtime_ns for p in song.iterdir()}
     _run_offline("--check", "--output-dir", str(tmp_path))
     output = capsys.readouterr().out
-    assert "Passed: 1  ·  Warnings: 1  ·  Failed: 0" in output
-    assert "ReplayGain" in output and "cover" in output
+    assert _summary(output) == ["✓ Passed: 1", "⚠ Warnings: 1", "Failed: 0"]
+    assert "ReplayGain" in output and "Cover file" in output
     assert before == {p: p.stat().st_mtime_ns for p in song.iterdir()}
 
 
@@ -78,14 +82,15 @@ def test_check_reports_unsafe_and_unreadable_files_and_continues(
         assert library.run(tmp_path, Console(True)) == 1
     output = capsys.readouterr().out
     assert "Failed: 4" in output
-    assert "UTF-8" in output and "Unsafe" in output
+    assert "UTF-8" in output and "plain file name" in output
 
 
 def test_empty_and_broken_libraries_fail(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert library.run(tmp_path, Console(True)) == 1
-    assert "No UltraStar songs found" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "✗ No UltraStar songs found" in output and "-o" in output
     (tmp_path / "song.txt").write_text("#MP3:broken.mp3")
     (tmp_path / "broken.mp3").write_bytes(b"not audio")
     with patch.object(library, "_probe", return_value=False):
@@ -139,7 +144,8 @@ def test_normalization_skips_oversized_index_and_continues(
         measure.assert_called_once_with(good)
     assert large.read_bytes() == before
     assert replaygain.inspect(good).ready
-    assert "Passed: 1  ·  Warnings: 0  ·  Failed: 1" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert _summary(output) == ["✓ Passed: 1", "Warnings: 0", "✗ Failed: 1"]
 
 
 def test_deep_check_catches_damaged_aac_frames(
@@ -262,6 +268,7 @@ def test_optional_media_problems_warn_without_failing_the_song(
         assert library.run(tmp_path, Console(True)) == 0
     result = capsys.readouterr().out
     assert "Unreadable ReplayGain tags" in result and "video" in result
+    assert "song.txt\n  ├─ ⚠ " in result and result.count("  └─ ⚠ ") == 1
     assert "Warnings: 1" in result
 
 
@@ -303,12 +310,14 @@ def test_shared_audio_warning_stays_local_to_the_song_folder(
     ):
         assert library.run(tmp_path, Console(True)) == 0
     result = capsys.readouterr().out
-    assert "Shares audio with Duet.txt" in result
-    assert "Passed: 2  ·  Warnings: 1  ·  Failed: 0" in result
+    assert "same audio file as Duet.txt" in result
+    assert _summary(result) == ["✓ Passed: 2", "⚠ Warnings: 1", "Failed: 0"]
 
 
-@pytest.mark.parametrize("damaged", [False, True])
-def test_offline_cache_requires_verified_media(tmp_path: Path, damaged: bool) -> None:
+@pytest.mark.parametrize("damaged", [None, "track.mp4", ".usdb-media.sha256"])
+def test_offline_cache_requires_verified_media(
+    tmp_path: Path, damaged: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
     folder = tmp_path / "Album"
     folder.mkdir()
     song = tmp_path / "track"
@@ -317,12 +326,13 @@ def test_offline_cache_requires_verified_media(tmp_path: Path, damaged: bool) ->
     song.with_suffix(".mp4").write_bytes(b"video")
     media_pair.publish(song, song.with_suffix(".m4a"), folder, b"settings")
     if damaged:
-        (folder / "track.mp4").write_bytes(b"other")
+        (folder / damaged).write_bytes(b"other")
     before = {p.name: p.read_bytes() for p in folder.iterdir()}
     status = library.run(folder, Console(True), normalize=True)
     after = {p.name: p.read_bytes() for p in folder.iterdir()}
     if damaged:
         assert status == 1
+        assert "Could not verify downloaded files" in capsys.readouterr().out
         assert after == before
     else:
         assert status == 0
@@ -332,3 +342,64 @@ def test_offline_cache_requires_verified_media(tmp_path: Path, damaged: bool) ->
         }
         record = media_pair.verified_pair(folder / "track", b"settings")
         assert record and record.audio == folder / "track.m4a"
+
+
+def test_library_results_are_marked_and_separate_from_the_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in ("Bad", "New", "Old"):
+        (tmp_path / f"{name}.txt").write_text(f"#MP3:{name}.mp3\n")
+        (tmp_path / f"{name}.mp3").write_bytes(b"audio")
+    (tmp_path / "Bad.mp3").unlink()
+    with patch.object(library, "_normalize", side_effect=["-4.20 dB", None]):
+        assert library.run(tmp_path, Console(True), normalize=True) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "Bad.txt",
+        "  └─ ✗ Audio file is missing, empty or not a regular file",
+        "Checking ReplayGain for New.txt",
+        "New.txt",
+        "  └─ ✓ ReplayGain tags written (-4.20 dB)",
+        "Checking ReplayGain for Old.txt",
+        "Old.txt",
+        "  └─ ✓ ReplayGain already present",
+        "",
+        "Summary:",
+        "  ✓ Passed: 2",
+        "  Warnings: 0",
+        "  ✗ Failed: 1",
+    ]
+
+
+def test_instrumental_result_joins_the_tree_of_its_song(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "Song.txt").write_text("#MP3:a.mp3\n#INSTRUMENTAL:b.mp3\n")
+    for name in ("a.mp3", "b.mp3"):
+        (tmp_path / name).write_bytes(b"audio")
+    with patch.object(
+        library, "_normalize", side_effect=["-4.20 dB", replaygain.ReplayGainError]
+    ):
+        assert library.run(tmp_path, Console(True), normalize=True) == 1
+    output = capsys.readouterr().out
+    assert (
+        "Song.txt\n"
+        "  ├─ ✓ ReplayGain tags written (-4.20 dB)\n"
+        "  └─ ✗ Instrumental: Could not add volume tags (ReplayGain)\n"
+    ) in output
+    assert _summary(output) == ["✓ Passed: 1", "Warnings: 0", "✗ Failed: 1"]
+
+
+def test_interrupt_still_shows_tracks_that_were_already_tagged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "Song.txt").write_text("#MP3:a.mp3\n#INSTRUMENTAL:b.mp3\n")
+    for name in ("a.mp3", "b.mp3"):
+        (tmp_path / name).write_bytes(b"audio")
+    with (
+        patch.object(
+            library, "_normalize", side_effect=["-4.20 dB", KeyboardInterrupt]
+        ),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        library.run(tmp_path, Console(True), normalize=True)
+    assert "  └─ ✓ ReplayGain tags written (-4.20 dB)" in capsys.readouterr().out

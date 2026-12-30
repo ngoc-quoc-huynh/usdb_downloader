@@ -77,10 +77,9 @@ class App:
                 fail(path, "Could not read input file")
 
         def shared_video(path: Path, first: Path, video_id: str) -> None:
-            self._console.library_issue(
+            self._console.print_warning(
                 path.name,
                 f"Shares YouTube ID {video_id} with {first.name}",
-                warning=True,
             )
 
         files = await asyncio.to_thread(
@@ -110,7 +109,7 @@ class App:
                 except YoutubeDownloaderException as error:
                     fail(source, error.reason)
                 except replaygain.ReplayGainError:
-                    fail(source, "Could not measure or tag audio for ReplayGain")
+                    fail(source, "Could not add volume tags (ReplayGain)")
                 except OSError as error:
                     logger.error("Could not save song %s: %s", source.stem, error)
                     if isinstance(error, PermissionError):
@@ -212,7 +211,7 @@ class App:
                     )
                 except replaygain.ReplayGainError as error:
                     raise YoutubeDownloaderException(
-                        reason="Could not measure or tag audio for ReplayGain"
+                        reason="Could not add volume tags (ReplayGain)"
                     ) from error
 
             audio = await _finish_before_cleanup(

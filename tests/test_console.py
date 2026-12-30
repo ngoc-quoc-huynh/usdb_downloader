@@ -353,3 +353,80 @@ def test_cached_and_failed_songs_count_without_skewing_batch_eta() -> None:
         assert "Downloaded: 1  ·  Cached: 3" in summary
         assert "Total time: 02:05" in summary
         assert "Average per downloaded song: 02:00" in summary
+
+
+def _redirected() -> tuple[Console, StringIO]:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(file=output, force_interactive=False, width=100)
+    return console, output
+
+
+def test_problems_found_before_the_first_song_are_not_tree_branches() -> None:
+    console, output = _redirected()
+    console.print_warning("A.txt", "Shares YouTube ID x with B.txt")
+    console.print_song_error("[bold]Bad[/bold].txt — Invalid UTF-8 text")
+    console.print_song_count(1)
+    console.print_song_start(1, 1, "A")
+    console.print_song_error("A.txt — Video is private")
+    lines = output.getvalue().splitlines()
+    assert lines[:4] == [
+        "⚠ A.txt — Shares YouTube ID x with B.txt",
+        "✗ [bold]Bad[/bold].txt — Invalid UTF-8 text",
+        "",
+        "Found 1 song to process",
+    ]
+    assert "  └─ ✗ A.txt — Video is private" in lines
+
+
+def test_library_tree_colors_only_the_name_and_marks() -> None:
+    output = StringIO()
+    console = Console(enabled=True)
+    console._console = RichConsole(
+        file=output,
+        force_terminal=True,
+        color_system="standard",
+        no_color=False,
+        width=100,
+    )
+    console.library_song(
+        "[bold]A[/bold].txt", [("warning", "One, [red]or[/red]\n"), ("failed", "Two")]
+    )
+    assert output.getvalue().splitlines() == [
+        "\x1b[36m[bold]A[/bold].txt\x1b[0m",
+        "  ├─ \x1b[33m⚠\x1b[0m One, [red]or[/red]\\n",
+        "  └─ \x1b[31m✗\x1b[0m Two",
+    ]
+
+
+def test_redirected_song_steps_stay_in_one_tree() -> None:
+    console, output = _redirected()
+    with patch("usdb_downloader.console.monotonic", return_value=0) as clock:
+        console.print_song_count(1)
+        console.print_song_start(1, 1, "Song")
+        with console.download_progress("example") as update:
+            assert update is not None
+            update("audio", "downloading", None, None, None)
+            update("video", "finished", None, None, None)
+            clock.return_value = 41
+        console.print_song_success()
+    assert output.getvalue().splitlines()[2:] == [
+        "Processing 1/1: Song",
+        "  ├─ Overall  0%  0/1 done  Estimating…",
+        "  ├─ Fetching YouTube media (example)",
+        "  │  ├─ Audio  Downloading",
+        "  │  ├─ Video  Finished",
+        "  │  └─ Elapsed  00:41",
+        "  └─ ✓ Completed",
+        "",
+    ]
+
+
+def test_empty_input_explains_what_to_do_before_the_summary() -> None:
+    console, output = _redirected()
+    console.print_song_count(0)
+    console.print_summary(0, skipped=["Song.txt"])
+    lines = output.getvalue().splitlines()
+    assert lines[0].startswith("⚠ No valid song files")
+    assert "-i" in lines[1]
+    assert lines[2:4] == ["", "Summary:"]

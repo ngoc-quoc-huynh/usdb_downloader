@@ -99,28 +99,41 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _update(console: Console, release: updates.Release | None = None) -> int:
+    installing = False
     try:
         if release is None:
             console.update_status("Checking for updates…")
             release = updates.latest()
         if release is None:
-            console.update_status(f"USDB Downloader v{_app_version} is up to date.")
-        elif not release.digest:
-            console.update_status(
-                f"Update available · {release.tag}\n{release.url}\n"
-                "Update using your original installation method."
+            console.update_result(
+                f"USDB Downloader v{_app_version} is up to date.",
+                success=True,
+                nested=False,
             )
-        elif console.confirm_update(_app_version, release.tag, release.url):
-            console.update_status("Downloading and verifying the update…")
+            return 0
+        console.update_available(_app_version, release.tag, release.url)
+        if not release.digest:
+            console.update_status("Update using your original installation method.")
+        elif console.confirm_update():
+            installing = True
+            console.update_status("  ├─ Downloading and verifying the update…")
             updates.install(release)
-            console.update_status(f"Updated to {release.tag}. Ready for your next run.")
+            console.update_result(
+                f"Updated to {release.tag}. Ready for your next run.",
+                success=True,
+                nested=True,
+            )
         else:
             console.update_status("Skipped. Run with --update to try again later.")
     except updates.UpdateError as error:
-        console.update_status(str(error))
+        console.update_result(str(error), success=False, nested=installing)
         return 1
     except Exception:
-        console.update_status("Update failed. Check your connection and folder access.")
+        console.update_result(
+            "Update failed. Check your connection and folder access.",
+            success=False,
+            nested=installing,
+        )
         return 1
     return 0
 

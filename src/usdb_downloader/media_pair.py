@@ -94,7 +94,9 @@ def offline_record(original: Path) -> Record | None:
         return None
     record = verified_pair(original.with_suffix(""))
     if not record or record.audio != original:
-        raise ValueError("Cache verification failed, audio left unchanged")
+        raise ValueError(
+            "Could not verify downloaded files, so the audio was left untouched"
+        )
     return record
 
 

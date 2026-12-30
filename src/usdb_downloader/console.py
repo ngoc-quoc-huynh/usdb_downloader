@@ -28,6 +28,11 @@ logger = logging.getLogger(__name__)
 _COMPACT_WIDTH = 56
 _ALIGNED_WIDTH = 79  # Track bars have their full width from here on.
 _BAR_WIDTH = 22
+_LIBRARY_MARKS = {
+    "passed": ("✓", "green"),
+    "warning": ("⚠", "yellow"),
+    "failed": ("✗", "red"),
+}
 
 
 def safe_text(value: str) -> str:
@@ -72,7 +77,8 @@ def _batch_line(
     percent = batch.percent
     label = f"{floor(percent * 10) / 10:.1f}" if width else str(int(percent))
     compact = 0 < width < _COMPACT_WIDTH
-    prefix = "Overall " if compact else "  └─ Overall  "
+    # Without a width, the song's steps are printed below this line.
+    prefix = "Overall " if compact else f"  {'└' if width else '├'}─ Overall  "
     if width >= _ALIGNED_WIDTH:
         # Line up with the percentages in `_transfer_line`.
         label = label.rjust(32 - len(prefix))
@@ -147,6 +153,7 @@ class Console:
         self._batch: BatchProgress | None = None
         self._live: Live | None = None
         self._activity: Callable[[], Text | Group] | None = None
+        self._listed = False
 
     def _render(self) -> Text | Group:
         activity = self._activity
@@ -188,6 +195,16 @@ class Console:
         if self._enabled:
             self._console.print(*args, emoji=False, **kwargs)
 
+    def _print_listed(self, message: str, style: str = "") -> None:
+        """Print a line that belongs to no song's tree."""
+        self._print(Text(safe_text(message), style=style))
+        self._listed = True
+
+    def _end_list(self) -> None:
+        if self._listed:
+            self._print()
+        self._listed = False
+
     @property
     def interactive(self) -> bool:
         return self._console.is_interactive
@@ -195,11 +212,19 @@ class Console:
     def update_status(self, message: str) -> None:
         self._console.print(Text(message))
 
-    def confirm_update(self, installed: str, tag: str, url: str) -> bool:
+    def update_result(self, message: str, *, success: bool, nested: bool) -> None:
+        line = Text("  └─ " if nested else "")
+        mark, style = ("✓", "green") if success else ("✗", "red")
+        line.append(f"{mark} {message}", style=style)
+        self._console.print(line)
+
+    def update_available(self, installed: str, tag: str, url: str) -> None:
         self._console.print(
             Text(f"Update available · v{installed} → {tag}", style="bold cyan")
         )
         self._console.print(Text(url, style=f"link {url}"))
+
+    def confirm_update(self) -> bool:
         if not (self.interactive and sys.stdin and sys.stdin.isatty()):
             return False
         try:
@@ -217,11 +242,16 @@ class Console:
         self._batch = BatchProgress(count, monotonic()) if count else None
         if self._batch:
             self._batch.song_started = self._batch.started
+        self._end_list()
         if count > 0:
             noun = "song" if count == 1 else "songs"
             self._print(f"[bold]Found {count} {noun} to process[/bold]\n")
         else:
             self._print("[yellow]⚠ No valid song files found to process[/yellow]")
+            self._print(
+                "  Add USDB .txt files with a YouTube ID, or use -i to pick another"
+                " folder.\n"
+            )
 
     def print_song_start(self, idx: int, total: int, name: str) -> None:
         if self._batch:
@@ -233,10 +263,12 @@ class Console:
             self._print(_batch_line(self._batch))
 
     def print_song_step(self, message: str) -> None:
-        if self._enabled:
+        if not self._enabled:
+            logger.info("%s", safe_text(message))
+        elif self._batch:
             self._print(f"  ├─ {escape(message)}")
         else:
-            logger.info("%s", safe_text(message))
+            self._print_listed(message)
 
     @contextmanager
     def download_progress(self, video_id: str) -> Generator[ProgressCallback | None]:
@@ -266,7 +298,7 @@ class Console:
             if not self._console.is_interactive and (
                 previous is None or previous.stage != stage
             ):
-                self._print(f"  │  {kind.title()}  {stage[:1].upper() + stage[1:]}")
+                self._print(f"  │  ├─ {kind.title()}  {stage[:1].upper() + stage[1:]}")
 
         def render() -> Text:
             width = self._console.width
@@ -295,6 +327,7 @@ class Console:
             self.print_song_step(f"Media ready in {_duration(monotonic() - started)}")
         else:
             yield update
+            self._print(f"  │  └─ Elapsed  {_duration(monotonic() - started)}")
 
     def print_song_success(self, message: str = "Completed") -> None:
         self._finish_song(success=True)
@@ -310,8 +343,10 @@ class Console:
         self._finish_song(success=False)
         if not self._enabled:
             logger.error("%s", safe_text(message))
-            return
-        self._print(f"  └─ [red]✗ {escape(message)}[/red]\n")
+        elif self._batch:
+            self._print(f"  └─ [red]✗ {escape(message)}[/red]\n")
+        else:
+            self._print_listed(f"✗ {message}", "red")
 
     def print_summary(
         self,
@@ -322,9 +357,7 @@ class Console:
     ) -> None:
         self._print("[bold]Summary:[/bold]")
         self._print(f"  [green]✓ Successful: {processed}[/green]")
-        style = "red" if failures else "default"
-        mark = "✗ " if failures else ""
-        self._print(Text(f"  {mark}Failed: {len(failures)}", style=style))
+        self._print_problem_count("Failed", len(failures), "✗", "red")
         if self._batch:
             batch = self._batch
             self._print(
@@ -350,23 +383,39 @@ class Console:
                 self._print(Text(f"  • {safe_text(name)}"))
         self._print()
 
+    def _print_problem_count(
+        self, label: str, count: int, mark: str, style: str
+    ) -> None:
+        if count:
+            self._print(Text(f"  {mark} {label}: {count}", style=style))
+        else:
+            self._print(f"  {label}: 0")
+
     def print_interrupt(self) -> None:
         self._print("\n[yellow]⚠ Interrupted by user[/yellow]")
 
-    def library_issue(self, name: str, reason: str, *, warning: bool = False) -> None:
-        label = "Warning" if warning else "Failed"
+    def print_warning(self, name: str, reason: str) -> None:
         if not self._enabled:
             logger.warning("%s — %s", safe_text(name), safe_text(reason))
             return
-        self._print(
-            Text(
-                f"{label}  {safe_text(name)} — {safe_text(reason)}",
-                style="yellow" if warning else "red",
-            )
-        )
+        self._print_listed(f"⚠ {name} — {reason}", "yellow")
+
+    def library_song(self, name: str, results: Sequence[tuple[str, str]]) -> None:
+        """Print a song with its (status, message) results as a tree."""
+        self._print_listed(name, "cyan")
+        for idx, (status, message) in enumerate(results, 1):
+            mark, style = _LIBRARY_MARKS[status]
+            line = Text("  └─ " if idx == len(results) else "  ├─ ")
+            line.append(mark, style)
+            line.append(f" {safe_text(message)}")
+            self._print(line)
 
     def library_summary(self, passed: int, warnings: int, failed: int) -> None:
-        self._print(f"Passed: {passed}  ·  Warnings: {warnings}  ·  Failed: {failed}")
+        self._end_list()
+        self._print("[bold]Summary:[/bold]")
+        self._print(f"  [green]✓ Passed: {passed}[/green]")
+        self._print_problem_count("Warnings", warnings, "⚠", "yellow")
+        self._print_problem_count("Failed", failed, "✗", "red")
 
     def print_failure(self, message: str) -> None:
         self._print(f"\n[red]✗ {escape(message)}[/red]")
