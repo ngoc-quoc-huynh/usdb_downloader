@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import io
 import logging
+import os
 import re
+import stat
 from typing import TYPE_CHECKING, Final
 
 from usdb_downloader.models import File
@@ -13,9 +16,42 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
+MAX_SONG_BYTES: Final = 8 * 1024 * 1024
+
+
+class SongInputError(OSError):
+    """The input is unsafe, too large, or changed while being read."""
+
 
 class SongReadError(OSError):
     """A previously scanned song can no longer be loaded."""
+
+
+def _read_song_bytes(path: Path, *, headers_only: bool = False) -> bytes:
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise SongInputError("Expected a regular song file")
+
+    # Nonblocking and no-follow flags also protect against replacement after lstat.
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        after = os.fstat(stream.fileno())
+        if not stat.S_ISREG(after.st_mode) or not os.path.samestat(before, after):
+            raise SongInputError("Song file changed while reading")
+        if headers_only:
+            return stream.read(65537)
+        if after.st_size > MAX_SONG_BYTES:
+            raise SongInputError(f"Song file exceeds {MAX_SONG_BYTES // 1024**2} MiB")
+        # Read at most the checked size plus one byte, even if the file grows.
+        data = stream.read(after.st_size + 1)
+        if len(data) != after.st_size:
+            raise SongInputError("Song file changed while reading")
+        return data
 
 
 class Parser:
@@ -36,10 +72,11 @@ class Parser:
     def local_headers(path: Path) -> dict[str, str] | None:
         """Read a finished USDX song without interpreting #VIDEO as a YouTube ID."""
         headers: dict[str, str] = {}
-        with path.open("rb") as stream:
-            data = stream.read(65537)
+        data = _read_song_bytes(path, headers_only=True)
         for line in data.splitlines():
             line = line.removeprefix(b"\xef\xbb\xbf").strip()
+            if not line and not headers:
+                continue
             if not line.startswith(b"#"):
                 break
             key, _, value = line[1:].decode("utf-8").partition(":")
@@ -62,13 +99,6 @@ class Parser:
             return headers["AUDIO"]
         return headers.get("MP3", "")
 
-    def iter_files(
-        self,
-        *,
-        on_error: Callable[[Path, OSError | UnicodeError], None] | None = None,
-    ) -> Generator[File]:
-        yield from self._scan(self._parse_file, on_error)
-
     def iter_sources(
         self,
         *,
@@ -76,22 +106,36 @@ class Parser:
         on_skip: Callable[[Path], None] | None = None,
         on_shared_video: Callable[[Path, Path, str], None] | None = None,
     ) -> Generator[Path]:
-        """Count valid songs without keeping headers or lyrics in memory."""
+        """Yield valid song paths without keeping headers or lyrics in memory."""
+        if not self._input_dir.exists():
+            logger.warning("Input directory %s is missing", self._input_dir)
+            return
+
+        logger.info("Start scanning input directory %s", self._input_dir)
+
         first_use: dict[str, Path] = {}
+        count = 0
+        for path in self._input_dir.glob("*.txt"):
+            try:
+                song = self._parse_file(path, video_only=True)
+                if song is None:
+                    if on_skip:
+                        on_skip(path)
+                    continue
+                if on_shared_video:
+                    first = first_use.setdefault(song.video_id, path)
+                    if first != path:
+                        on_shared_video(path, first, song.video_id)
+            except (OSError, UnicodeError) as error:
+                logger.warning("Failed to read file %s: %s", path, error)
+                if on_error is not None:
+                    on_error(path, error)
+                continue
 
-        def scan_video(path: Path) -> Path | None:
-            song = self._parse_file(path, video_only=True)
-            if song is None:
-                if on_skip:
-                    on_skip(path)
-                return None
-            if on_shared_video:
-                first = first_use.setdefault(song.video_id, path)
-                if first != path:
-                    on_shared_video(path, first, song.video_id)
-            return path
+            yield path
+            count += 1
 
-        yield from self._scan(scan_video, on_error)
+        logger.info("Scanned %d file(s)", count)
 
     def read_song(self, path: Path) -> File:
         # Re-read the ID together with the lyrics in case the input changed.
@@ -102,32 +146,6 @@ class Parser:
         if song is None:
             raise SongReadError(path)
         return song
-
-    def _scan[T](
-        self,
-        read: Callable[[Path], T | None],
-        on_error: Callable[[Path, OSError | UnicodeError], None] | None,
-    ) -> Generator[T]:
-        if not self._input_dir.exists():
-            logger.warning("Input directory %s is missing", self._input_dir)
-            return
-
-        logger.info("Start scanning input directory %s", self._input_dir)
-
-        count = 0
-        for path in self._input_dir.glob("*.txt"):
-            try:
-                song = read(path)
-            except (OSError, UnicodeError) as error:
-                logger.warning("Failed to read file %s: %s", path, error)
-                if on_error is not None:
-                    on_error(path, error)
-                continue
-            if song is not None:
-                yield song
-                count += 1
-
-        logger.info("Scanned %d file(s)", count)
 
     def write_file(
         self, file: File, *, audio: Path | None = None, directory: Path | None = None
@@ -155,7 +173,8 @@ class Parser:
 
         logger.info("Start parsing file %s", name)
 
-        with path.open("r", encoding="utf-8") as src:
+        data = _read_song_bytes(path)
+        with io.StringIO(data.decode("utf-8-sig"), newline=None) as src:
             for raw_line in src:
                 line = raw_line.lstrip()
                 if line.startswith("#"):

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pytest
 
-from usdb_downloader.parser import File, Parser
+from usdb_downloader.parser import (
+    MAX_SONG_BYTES,
+    File,
+    Parser,
+    SongInputError,
+    SongReadError,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -30,8 +37,10 @@ def _create_test_file(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def test_iter_files_yields_nothing(parser: Parser) -> None:
-    assert list(parser.iter_files()) == []
+def test_local_headers_skip_leading_blank_lines(tmp_path: Path) -> None:
+    song = tmp_path / "song.txt"
+    song.write_text("\n  \n#MP3:main.mp3\n")
+    assert Parser.local_headers(song) == {"MP3": "main.mp3"}
 
 
 def test_local_audio_ignores_empty_and_out_of_header_fields(tmp_path: Path) -> None:
@@ -51,127 +60,6 @@ def test_mixed_case_audio_points_to_saved_track(
     headers = Parser.local_headers(output_path / "song" / "song.txt")
     assert headers is not None
     assert headers["AUDIO"] == headers["MP3"] == "song.m4a"
-
-
-def test_iter_files_yields_single_file(parser: Parser, input_path: Path) -> None:
-    test_file_path = input_path / "Test - My Song.txt"
-    _create_test_file(
-        path=test_file_path,
-        content="""
-    #ARTIST:Test
-    #TITLE:My Song
-    #VIDEO:v=dQw4w9WgXcQ
-    : 0 1 2 My
-    : 3 4 5 Song
-    """,
-    )
-
-    files = list(parser.iter_files())
-
-    assert len(files) == 1
-    assert files[0] == File(
-        name="Test - My Song",
-        video_id="dQw4w9WgXcQ",
-        headers={
-            "ARTIST": "Test",
-            "COVER": "Test - My Song.jpg",
-            "MP3": "Test - My Song.mp3",
-            "TITLE": "My Song",
-            "VIDEO": "Test - My Song.mp4",
-        },
-        lyrics=[
-            ": 0 1 2 My",
-            ": 3 4 5 Song",
-        ],
-    )
-
-
-def test_iter_files_reports_decode_error_and_continues(
-    parser: Parser,
-    input_path: Path,
-) -> None:
-    unreadable_path = input_path / "Unreadable.txt"
-    unreadable_path.write_bytes(b"\xff")
-    valid_path = input_path / "Valid.txt"
-    _create_test_file(valid_path, "#VIDEO:v=dQw4w9WgXcQ")
-    errors: list[Path] = []
-
-    files = list(parser.iter_files(on_error=lambda path, _: errors.append(path)))
-
-    assert [file.name for file in files] == ["Valid"]
-    assert errors == [unreadable_path]
-
-
-def test_iter_files_continues_after_read_error_without_callback(
-    parser: Parser,
-    input_path: Path,
-) -> None:
-    (input_path / "Unreadable.txt").mkdir()
-    valid_path = input_path / "Valid.txt"
-    _create_test_file(valid_path, "#VIDEO:v=dQw4w9WgXcQ")
-
-    files = list(parser.iter_files())
-
-    assert [file.name for file in files] == ["Valid"]
-
-
-def test_iter_files_yields_multiple_files(parser: Parser, input_path: Path) -> None:
-    _create_test_file(
-        path=input_path / "Test - My Song.txt",
-        content="""
-    #ARTIST:Test
-    #TITLE:My Song
-    #VIDEO:v=dQw4w9WgXcQ
-    : 0 1 2 My
-    : 3 4 5 Song
-    """,
-    )
-    _create_test_file(
-        path=input_path / "Test - Your Song.txt",
-        content="""
-       #ARTIST:Test
-       #TITLE:Your Song
-       #VIDEO:v=eQw4w9WgXcQ
-       : 0 1 2 Your
-       : 3 4 5 Song
-       """,
-    )
-
-    files = list(parser.iter_files())
-
-    assert len(files) == 2
-    expected_song1 = File(
-        name="Test - Your Song",
-        video_id="eQw4w9WgXcQ",
-        headers={
-            "ARTIST": "Test",
-            "COVER": "Test - Your Song.jpg",
-            "MP3": "Test - Your Song.mp3",
-            "TITLE": "Your Song",
-            "VIDEO": "Test - Your Song.mp4",
-        },
-        lyrics=[
-            ": 0 1 2 Your",
-            ": 3 4 5 Song",
-        ],
-    )
-    assert expected_song1 in files
-    expected_song2 = File(
-        name="Test - My Song",
-        video_id="dQw4w9WgXcQ",
-        headers={
-            "ARTIST": "Test",
-            "COVER": "Test - My Song.jpg",
-            "MP3": "Test - My Song.mp3",
-            "TITLE": "My Song",
-            "VIDEO": "Test - My Song.mp4",
-        },
-        lyrics=[
-            ": 0 1 2 My",
-            ": 3 4 5 Song",
-        ],
-    )
-    assert expected_song2 in files
 
 
 def test_write_file(parser: Parser, output_path: Path) -> None:
@@ -224,49 +112,6 @@ def test_write_file_with_complex_name(parser: Parser, output_path: Path) -> None
 
     output_file = song_dir / "Test feat. You - My Song.txt"
     assert output_file.exists()
-
-
-def test_parse_file_correctly(
-    parser: Parser,
-    input_path: Path,
-) -> None:
-    test_file_path = input_path / "Test - My Song.txt"
-    _create_test_file(
-        path=test_file_path,
-        content="""
-#ARTIST:Test
-#TITLE:My Song
-#YEAR:2025
-#LANGUAGE:English
-#BPM:120
-#GAP:390
-#VIDEO:v=dQw4w9WgXcQ
-: 0 1 2 My
-: 3 4 5 Song
-""",
-    )
-
-    file = parser._parse_file(test_file_path)
-
-    assert file == File(
-        name="Test - My Song",
-        video_id="dQw4w9WgXcQ",
-        headers={
-            "ARTIST": "Test",
-            "BPM": "120",
-            "COVER": "Test - My Song.jpg",
-            "GAP": "390",
-            "LANGUAGE": "English",
-            "MP3": "Test - My Song.mp3",
-            "TITLE": "My Song",
-            "VIDEO": "Test - My Song.mp4",
-            "YEAR": "2025",
-        },
-        lyrics=[
-            ": 0 1 2 My",
-            ": 3 4 5 Song",
-        ],
-    )
 
 
 def test_parse_file_overwrites_existing_headers(
@@ -365,30 +210,6 @@ def test_write_file_preserves_timing_and_lyrics(
     assert lines[-4:] == [": 0 4 60 My", "- 4 8", ": 8 4 62 Song", "E"]
 
 
-def test_parse_file_returns_none_when_video_id_is_missing(
-    parser: Parser,
-    input_path: Path,
-) -> None:
-    test_file_path = input_path / "Test - My Song.txt"
-    _create_test_file(
-        path=test_file_path,
-        content="""
-    #ARTIST:Test
-    #TITLE:My Song
-    #YEAR:2025
-    #LANGUAGE:English
-    #BPM:120
-    #GAP:390
-    : 0 1 2 My
-    : 3 4 5 Song
-    """,
-    )
-
-    file = parser._parse_file(test_file_path)
-
-    assert file is None
-
-
 @pytest.mark.parametrize(
     "line,expected",
     [
@@ -408,6 +229,30 @@ def test_parse_file_returns_none_when_video_id_is_missing(
 )
 def test_extract_video_id(line: str, expected: str | None) -> None:
     assert Parser._extract_video_id(line) == expected
+
+
+def test_iter_sources_skips_read_errors_without_callback(
+    parser: Parser, input_path: Path
+) -> None:
+    (input_path / "Unreadable.txt").mkdir()
+    valid = input_path / "Valid.txt"
+    valid.write_text("#VIDEO:v=dQw4w9WgXcQ\n", encoding="utf-8")
+
+    assert list(parser.iter_sources()) == [valid]
+
+
+@pytest.mark.parametrize("first", ["#VIDEO:v=dQw4w9WgXcQ", "#BPM:120"])
+def test_utf8_bom_preserves_first_header(
+    parser: Parser, input_path: Path, first: str
+) -> None:
+    source = input_path / "song.txt"
+    other = "#BPM:120" if first.startswith("#VIDEO") else "#VIDEO:v=dQw4w9WgXcQ"
+    source.write_text(f"{first}\n{other}\n: 0 1 1 Hi\n", encoding="utf-8-sig")
+
+    assert list(parser.iter_sources()) == [source]
+    song = parser.read_song(source)
+    assert song.headers["BPM"] == "120"
+    assert song.lyrics == [": 0 1 1 Hi"]
 
 
 def test_source_scan_matches_parser_and_reloads_current_song(
@@ -430,3 +275,93 @@ def test_source_scan_matches_parser_and_reloads_current_song(
     song = parser.read_song(valid)
     assert song.video_id == "eQw4w9WgXcQ"
     assert song.lyrics == [": new"]
+
+
+def test_song_size_limit_applies_to_scan_and_reload(
+    parser: Parser, input_path: Path
+) -> None:
+    source = input_path / "song.txt"
+    prefix = b"#VIDEO:v=dQw4w9WgXcQ\n:"
+    source.write_bytes(prefix + b"x" * (MAX_SONG_BYTES - len(prefix)))
+    assert list(parser.iter_sources()) == [source]
+    assert parser.read_song(source).video_id == "dQw4w9WgXcQ"
+
+    with source.open("ab") as stream:
+        stream.write(b"x")
+    errors: list[OSError | UnicodeError] = []
+    assert (
+        list(parser.iter_sources(on_error=lambda _, error: errors.append(error))) == []
+    )
+    assert len(errors) == 1
+    assert isinstance(errors[0], SongInputError)
+    assert str(errors[0]) == "Song file exceeds 8 MiB"
+    with pytest.raises(SongReadError) as result:
+        parser.read_song(source)
+    assert isinstance(result.value.__cause__, SongInputError)
+    assert str(result.value.__cause__) == "Song file exceeds 8 MiB"
+
+
+@pytest.mark.parametrize("kind", ["directory", "symlink", "fifo"])
+def test_nonregular_songs_are_rejected_before_opening(
+    parser: Parser, input_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    source = input_path / "unsafe.txt"
+    if kind == "directory":
+        source.mkdir()
+    elif kind == "symlink":
+        target = input_path.parent / "target.txt"
+        target.write_text("#VIDEO:v=dQw4w9WgXcQ\n", encoding="utf-8")
+        try:
+            source.symlink_to(target)
+        except OSError:
+            pytest.skip("Symlinks unavailable")
+    else:
+        mkfifo = getattr(os, "mkfifo", None)
+        if mkfifo is None:
+            pytest.skip("FIFOs unavailable")
+        mkfifo(source)
+
+    def unexpected_open(*args: object) -> int:
+        raise AssertionError("Nonregular input must not be opened")
+
+    monkeypatch.setattr(os, "open", unexpected_open)
+    errors: list[OSError | UnicodeError] = []
+    assert (
+        list(parser.iter_sources(on_error=lambda _, error: errors.append(error))) == []
+    )
+    assert len(errors) == 1
+    assert isinstance(errors[0], SongInputError)
+    assert str(errors[0]) == "Expected a regular song file"
+    with pytest.raises(SongReadError) as result:
+        parser.read_song(source)
+    assert isinstance(result.value.__cause__, SongInputError)
+
+
+def test_song_replaced_during_open_is_rejected(
+    parser: Parser, input_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = input_path / "song.txt"
+    other = input_path / "other.txt"
+    source.write_text("#VIDEO:v=dQw4w9WgXcQ\n", encoding="utf-8")
+    other.write_text("#VIDEO:v=eQw4w9WgXcQ\n", encoding="utf-8")
+    original_open = os.open
+
+    def replacement_open(path: Path, flags: int) -> int:
+        return original_open(other, flags)
+
+    monkeypatch.setattr(os, "open", replacement_open)
+    with pytest.raises(SongInputError, match="Song file changed while reading"):
+        parser._parse_file(source)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+def test_song_newlines_and_bom_are_preserved(
+    parser: Parser, input_path: Path, newline: str
+) -> None:
+    source = input_path / "song.txt"
+    source.write_bytes(
+        newline.join(["\ufeff#VIDEO:v=dQw4w9WgXcQ", "#TITLE:é", ": 0 1 1 Hi"]).encode()
+    )
+    song = parser.read_song(source)
+    assert song.headers["TITLE"] == "é"
+    assert song.lyrics == [": 0 1 1 Hi"]

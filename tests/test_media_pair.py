@@ -180,6 +180,7 @@ async def test_changed_video_removes_previous_audio_extension(
     assert not Path(f"{song_run.base}.{first}").exists()
     audio = Path(f"{song_run.base}.{second}")
     assert audio.read_bytes() == b"audio-eQw4w9WgXcQ"
+    assert song_run.video_path.read_bytes() == b"video-eQw4w9WgXcQ"
     assert f"#MP3:{audio.name}" in song_run.text_path.read_text(encoding="utf-8")
     assert song_run.audio.await_count == 2
     assert song_run.video.await_count == 2
@@ -387,18 +388,6 @@ async def test_interrupt_during_offline_rename_keeps_cache_consistent(
         media_pair.publish_update(old, staged)
     assert media_pair.offline_record(audio) is not None
     assert (audio.read_bytes() == b"tagged") == after_commit
-
-
-@pytest.mark.asyncio
-async def test_changed_video_id_downloads_new_pair(song_run: SongRun) -> None:
-    await song_run.run()
-    song_run.write_song(video_id="eQw4w9WgXcQ")
-    await song_run.run()
-
-    assert song_run.audio.await_count == 2
-    assert song_run.video.await_count == 2
-    assert song_run.audio_path.read_bytes() == b"audio-eQw4w9WgXcQ"
-    assert song_run.video_path.read_bytes() == b"video-eQw4w9WgXcQ"
 
 
 @pytest.mark.asyncio

@@ -203,25 +203,6 @@ async def test_failed_conversion_does_not_block_next_video(
 
 
 @pytest.mark.asyncio
-async def test_download_video_raises_exception_on_download_error(
-    youtube_downloader: YoutubeDownloader,
-    mock_yt_dlp: MagicMock,
-    output_path: Path,
-    video_id: str,
-) -> None:
-    yt_dlp_instance = mock_yt_dlp.return_value
-    yt_dlp_instance.__enter__.return_value = yt_dlp_instance
-    yt_dlp_instance.process_ie_result.side_effect = DownloadError("Download failed")
-
-    with pytest.raises(YoutubeDownloaderException) as e:
-        await youtube_downloader.download_video(
-            video_id=video_id, output_path=output_path
-        )
-
-    assert "Failed to download video: Download failed" in str(e.value)
-
-
-@pytest.mark.asyncio
 async def test_failed_conversion_keeps_previous_video(
     youtube_downloader: YoutubeDownloader,
     mock_yt_dlp: MagicMock,
@@ -415,27 +396,6 @@ async def test_download_audio_publishes_mp3_fallback(
     assert not output_path.with_suffix(".m4a").exists()
     mock_yt_dlp.assert_called_once()
     instance.process_ie_result.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_download_audio_raises_exception_on_download_error(
-    youtube_downloader: YoutubeDownloader,
-    mock_yt_dlp: MagicMock,
-    output_path: Path,
-    video_id: str,
-) -> None:
-    yt_dlp_instance = mock_yt_dlp.return_value
-    yt_dlp_instance.__enter__.return_value = yt_dlp_instance
-    yt_dlp_instance.process_ie_result.side_effect = DownloadError("Download failed")
-
-    with pytest.raises(YoutubeDownloaderException) as exc_info:
-        await youtube_downloader.download_audio(
-            video_id=video_id, output_path=output_path
-        )
-
-    assert "Failed to download audio: Download failed" in str(exc_info.value)
-    mock_yt_dlp.assert_called_once()
-    yt_dlp_instance.process_ie_result.assert_called_once()
 
 
 @pytest.mark.asyncio

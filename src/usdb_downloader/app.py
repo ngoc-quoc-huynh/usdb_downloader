@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 from usdb_downloader import cover, media_pair, replaygain, updates
-from usdb_downloader.parser import Parser, SongReadError
+from usdb_downloader.parser import Parser, SongInputError, SongReadError
 from usdb_downloader.youtube_downloader import (
     YoutubeDownloader,
     YoutubeDownloaderException,
@@ -65,6 +65,8 @@ class App:
         def on_file_error(path: Path, error: BaseException | None) -> None:
             if isinstance(error, UnicodeError):
                 fail(path, "Invalid UTF-8 text")
+            elif isinstance(error, SongInputError):
+                fail(path, str(error))
             elif isinstance(error, FileNotFoundError):
                 fail(path, "Input file no longer exists")
             elif isinstance(error, PermissionError):
@@ -81,12 +83,13 @@ class App:
                 warning=True,
             )
 
-        files = list(
+        files = await asyncio.to_thread(
+            list,
             self._parser.iter_sources(
                 on_error=on_file_error,
                 on_skip=lambda path: skipped.append(path.name),
                 on_shared_video=shared_video,
-            )
+            ),
         )
 
         self._console.print_song_count(len(files))
@@ -132,8 +135,8 @@ class App:
         self._console.print_song_step("Parsed song file")
         video_id = file.video_id
         base = self._output_dir / source.stem / source.stem
-        if base.parent.is_symlink():
-            raise OSError("Song directory cannot be a symlink")
+        if base.parent.is_symlink() or base.parent.is_junction():
+            raise OSError("Song directory cannot be a symlink or junction")
         settings = self._youtube_downloader.media_settings(video_id)
         cached = await asyncio.to_thread(media_pair.verified_pair, base, settings)
         base.parent.mkdir(parents=True, exist_ok=True)
