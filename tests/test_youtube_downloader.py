@@ -19,7 +19,7 @@ from yt_dlp.postprocessor.ffmpeg import (
     FFmpegPostProcessor,
     FFmpegPostProcessorError,
 )
-from yt_dlp.utils import DownloadError, ExtractorError
+from yt_dlp.utils import DownloadCancelled, DownloadError, ExtractorError
 
 from usdb_downloader.encoding_progress import EncodingProgress
 from usdb_downloader.youtube_downloader import (
@@ -319,6 +319,51 @@ async def test_progress_reports_download_processing_and_published_file(
         ("audio", "processing", None, None, None),
         ("audio", "finished", 100.0, None, None),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hooks", ["progress_hooks", "postprocessor_hooks"])
+@pytest.mark.parametrize("on_progress", [None, MagicMock()], ids=["silent", "progress"])
+async def test_cancel_stops_a_running_download_without_retrying(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+    hooks: str,
+    on_progress: MagicMock | None,
+) -> None:
+    instance = mock_yt_dlp.return_value
+    instance.__enter__.return_value = instance
+
+    def process(info: dict[str, str], *, download: bool) -> None:
+        youtube_downloader.cancel()
+        for hook in mock_yt_dlp.call_args.args[0][hooks]:
+            hook({"status": "started"})
+        raise AssertionError("The download continued")
+
+    instance.process_ie_result.side_effect = process
+    with pytest.raises(YoutubeDownloaderException) as failure:
+        await youtube_downloader.download_audio(
+            video_id, output_path, on_progress=on_progress
+        )
+    assert isinstance(failure.value.__cause__, DownloadCancelled)
+    instance.process_ie_result.assert_called_once()
+    assert not list(output_path.parent.iterdir())
+    if on_progress:
+        assert "failed" not in [entry.args[1] for entry in on_progress.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_cancel_prevents_the_next_download_from_starting(
+    youtube_downloader: YoutubeDownloader,
+    mock_yt_dlp: MagicMock,
+    output_path: Path,
+    video_id: str,
+) -> None:
+    youtube_downloader.cancel()
+    with pytest.raises(YoutubeDownloaderException):
+        await youtube_downloader.download_video(video_id, output_path)
+    mock_yt_dlp.assert_not_called()
 
 
 def test_encoding_reports_live_progress_before_ffmpeg_finishes(tmp_path: Path) -> None:

@@ -18,20 +18,67 @@ from usdb_downloader import main, updates
     ],
 )
 def test_download_directories(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     args: list[str],
     expected_input: str,
     expected_output: str,
 ) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path(expected_input).mkdir()
     monkeypatch.setenv("INPUT_DIR", "env input")
     monkeypatch.setenv("OUTPUT_DIR", "env output")
     monkeypatch.setattr(sys, "argv", ["usdb-downloader", *args])
     with patch.object(main, "_setup_logging"), patch.object(main, "App") as app:
         app.return_value.run = AsyncMock(return_value=None)
+        app.return_value.failures = []
         main.main()
     app.assert_called_once_with(
         input_dir=Path(expected_input), output_dir=Path(expected_output), console=ANY
     )
+
+
+@pytest.mark.parametrize(
+    ("failures", "error", "code"),
+    [([("Song.txt", "Private")], None, 1), ([], KeyboardInterrupt, 130)],
+    ids=["failed", "interrupted"],
+)
+def test_incomplete_downloads_have_an_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failures: list[tuple[str, str]],
+    error: type[BaseException] | None,
+    code: int,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["usdb-downloader", "-i", str(tmp_path)])
+    with (
+        patch.object(main, "_setup_logging"),
+        patch.object(main, "App") as app,
+        pytest.raises(SystemExit) as result,
+    ):
+        app.return_value.run = AsyncMock(return_value=None, side_effect=error)
+        app.return_value.failures = failures
+        main.main()
+    assert result.value.code == code
+
+
+def test_missing_input_names_the_folder_and_the_option(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["usdb-downloader", "-i", "songs"])
+    with (
+        patch.object(main, "_setup_logging"),
+        patch.object(main, "App", side_effect=AssertionError("Downloader started")),
+        pytest.raises(SystemExit) as result,
+    ):
+        main.main()
+    assert result.value.code == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "",
+        "✗ Input directory not found: songs",
+        "  Create it and add USDB .txt files, or use -i to pick another folder.",
+    ]
 
 
 def test_default_directories(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,7 +148,7 @@ def test_update_requires_interactive_consent(
     assert result.value.code == 0
     assert prompt.called == tty
     if install:
-        update.assert_called_once_with(release)
+        update.assert_called_once_with(release, ANY)
     else:
         update.assert_not_called()
 
@@ -126,6 +173,7 @@ def _update_output(*, latest: object, install: object = None) -> list[str]:
         patch.object(updates, "install", side_effect=[install]),
         patch.object(sys.stdin, "isatty", return_value=True),
         patch("rich.console.Console.input", return_value="y"),
+        patch("usdb_downloader.console.Live"),
     ):
         main._update(console)
     return output.getvalue().splitlines()
@@ -145,7 +193,7 @@ def _update_output(*, latest: object, install: object = None) -> list[str]:
 )
 def test_update_steps_look_like_song_steps(install: object, result: str) -> None:
     assert _update_output(latest=_RELEASE, install=install)[-2:] == [
-        "  ├─ Downloading and verifying the update…",
+        "  ├─ Updating to v99.0.0",
         f"  └─ {result}",
     ]
 
@@ -155,8 +203,12 @@ def test_update_steps_look_like_song_steps(install: object, result: str) -> None
     [
         (None, "\x1b[32m✓ USDB Downloader v2.0.0 is up to date.\x1b[0m"),
         (updates.UpdateError("No release."), "\x1b[31m✗ No release.\x1b[0m"),
+        (
+            OSError("private"),
+            "\x1b[31m✗ Could not check for updates. Check your connection.\x1b[0m",
+        ),
     ],
-    ids=["current", "failed"],
+    ids=["current", "failed", "offline"],
 )
 def test_update_check_result_has_no_tree_without_steps(
     latest: object, result: str

@@ -12,7 +12,7 @@ from usdb_downloader.portable import tool
 from usdb_downloader.staging import staging_directory
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
     from pathlib import Path
 
     from usdb_downloader.console import Console
@@ -167,18 +167,21 @@ class _Scan:
         self.root = root
         self.console = console
         self.normalize = normalize
-        self.passed = self.warnings = self.failed = 0
+        self.passed = self.warnings = 0
+        self.failures: list[tuple[str, str]] = []
         self.seen: set[Path] = set()
         self.first_use: dict[tuple[int, int], str] = {}
         self.results: list[tuple[str, str]] = []
 
     def fail(self, reason: str) -> None:
-        self.failed += 1
         self.results.append(("failed", reason))
 
     def report(self, label: str) -> None:
         if self.results:
             self.console.library_song(label, self.results)
+            self.failures.extend(
+                (label, reason) for status, reason in self.results if status == "failed"
+            )
             self.results.clear()
 
     def inaccessible(self, error: OSError) -> None:
@@ -264,11 +267,35 @@ class _Scan:
             self.report(label)
 
 
+def _is_song(path: Path) -> bool:
+    try:
+        return Parser.local_headers(path) is not None
+    except OSError, ValueError:
+        return True  # Processing it reports the problem.
+
+
+def _folders(root: Path, on_error: Callable[[OSError], None]) -> Generator[list[Path]]:
+    """Yield the text files of each folder."""
+    for directory, dirs, files in root.walk(on_error=on_error):
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if not d.startswith(".") and not (directory / d).is_junction()
+        )
+        yield [directory / f for f in sorted(files) if f.lower().endswith(".txt")]
+
+
 def run(
     root: Path, console: Console, *, normalize: bool = False, deep: bool = False
 ) -> int:
+    hint = "Use -o to choose your song library."
+    if not root.exists(follow_symlinks=False):
+        console.print_failure(f"Song library not found: {root}", hint)
+        return 1
     if not root.is_dir() or root.is_symlink() or root.is_junction():
-        console.print_failure("Output directory is missing, a file or a link")
+        console.print_failure(
+            f"Song library must be a folder, not a file or link: {root}", hint
+        )
         return 1
     program = "ffmpeg" if deep or normalize else "ffprobe"
     if not shutil.which(tool(program)):
@@ -276,24 +303,25 @@ def run(
         return 1
 
     scan = _Scan(root, console, normalize)
-    for directory, dirs, files in root.walk(on_error=scan.inaccessible):
-        # Duets and alternate charts often share media in the same folder.
-        inspect = cache(scan.decode) if deep else _probe
-        scan.seen.clear()
-        scan.first_use.clear()
-        dirs[:] = [
-            d
-            for d in dirs
-            if not d.startswith(".") and not (directory / d).is_junction()
-        ]
-        for name in sorted(files):
-            if name.lower().endswith(".txt"):
-                scan.process_song(directory / name, inspect)
-
-    if not (scan.passed or scan.warnings or scan.failed):
-        console.print_failure(
-            "No UltraStar songs found. Use -o to choose your song library."
-        )
+    folders = _folders(root, scan.inaccessible)
+    # Count the songs first to show overall progress.
+    folders = [[path for path in paths if _is_song(path)] for paths in folders]
+    remaining = sum(map(len, folders))
+    if not remaining and not scan.failures:
+        console.print_failure("No UltraStar songs found", hint)
         return 1
-    console.library_summary(scan.passed, scan.warnings, scan.failed)
-    return int(scan.failed > 0)
+    try:
+        with console.library_progress(remaining) as advance:
+            for paths in folders:
+                # Duets and alternate charts often share media in the same folder.
+                inspect = cache(scan.decode) if deep else _probe
+                scan.seen.clear()
+                scan.first_use.clear()
+                for path in paths:
+                    scan.process_song(path, inspect)
+                    remaining -= 1
+                    advance()
+    finally:
+        # An interrupt must not hide the problems found so far.
+        console.library_summary(scan.passed, scan.warnings, scan.failures, remaining)
+    return int(bool(scan.failures))

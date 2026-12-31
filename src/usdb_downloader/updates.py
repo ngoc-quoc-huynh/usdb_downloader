@@ -25,7 +25,7 @@ else:
     winreg = None
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 _REPO = "ngoc-quoc-huynh/usdb_downloader"
 _MAX_DOWNLOAD = 512 * 1024 * 1024
@@ -110,14 +110,23 @@ def available(output_dir: Path) -> Release | None:
         return None
 
 
-def download_verified(url: str, archive: Path, expected_digest: str) -> None:
+def download_verified(
+    url: str,
+    archive: Path,
+    expected_digest: str,
+    on_progress: Callable[[str, float | None], None] | None = None,
+) -> None:
     digest = hashlib.sha256()
     with urlopen(url, timeout=30) as response, archive.open("xb") as target:
+        total = response.length if on_progress else None
         while chunk := response.read(1024 * 1024):
             if target.tell() + len(chunk) > _MAX_DOWNLOAD:
                 raise UpdateError("The archive exceeds the download size limit.")
             digest.update(chunk)
             target.write(chunk)
+            if on_progress:
+                percent = min(100, target.tell() / total * 100) if total else None
+                on_progress("Downloading", percent)
     if f"sha256:{digest.hexdigest()}" != expected_digest:
         raise UpdateError("The archive failed its SHA-256 check. Try again later.")
 
@@ -238,7 +247,9 @@ def _show_version(folder: Path, number: str) -> None:
             winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, number)
 
 
-def install(release: Release) -> None:
+def install(
+    release: Release, on_progress: Callable[[str, float | None], None] | None = None
+) -> None:
     """Stage a fresh runtime and retain the previous version for rollback."""
     exe = Path(sys.executable)
     if (
@@ -259,7 +270,9 @@ def install(release: Release) -> None:
         url = (
             f"https://github.com/{_REPO}/releases/download/{release.tag}/{archive.name}"
         )
-        download_verified(url, archive, release.digest)
+        download_verified(url, archive, release.digest, on_progress)
+        if on_progress:
+            on_progress("Unpacking", None)
         runtime = _unpack(archive, stage, release.tag)
         # Windows locks loaded files. Leave the old runtime where it is and
         # rename the running executable instead of trying to overwrite it.

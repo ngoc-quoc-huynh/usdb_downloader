@@ -115,7 +115,7 @@ class Parser:
 
         first_use: dict[str, Path] = {}
         count = 0
-        for path in self._input_dir.glob("*.txt"):
+        for path in sorted(self._input_dir.glob("*.txt")):
             try:
                 song = self._parse_file(path, video_only=True)
                 if song is None:

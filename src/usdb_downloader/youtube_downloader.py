@@ -9,11 +9,17 @@ from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from yt_dlp import YoutubeDL
 from yt_dlp.networking.exceptions import HTTPError
-from yt_dlp.utils import DownloadError, PostProcessingError, YoutubeDLError
+from yt_dlp.utils import (
+    DownloadCancelled,
+    DownloadError,
+    PostProcessingError,
+    YoutubeDLError,
+)
 
 from usdb_downloader.encoding_progress import EncodingProgress
 from usdb_downloader.failure_reason import failure_reason
@@ -112,6 +118,17 @@ class YoutubeDownloader:
             }
         ],
     }
+
+    def __init__(self) -> None:
+        self._cancelled = Event()
+
+    def cancel(self) -> None:
+        """Stop running downloads at their next progress report."""
+        self._cancelled.set()
+
+    def _stop_if_cancelled(self, _status: object = None) -> None:
+        if self._cancelled.is_set():
+            raise DownloadCancelled
 
     @classmethod
     def media_settings(cls, video_id: str) -> bytes:
@@ -297,6 +314,8 @@ class YoutubeDownloader:
                     self._download, video_id, output_path, opts, info, on_progress
                 )
             except (YoutubeDLError, OSError) as error:
+                if self._cancelled.is_set():
+                    raise YoutubeDownloaderException("Download cancelled") from error
                 if refreshed or not self._media_forbidden(error):
                     if on_progress is not None:
                         on_progress(kind, "failed", None, None, None)
@@ -346,6 +365,7 @@ class YoutubeDownloader:
         info: MediaInfo | None,
         on_progress: ProgressCallback | None,
     ) -> Path:
+        self._stop_if_cancelled()
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # Audio and video can both arrive as WebM. Isolate their intermediates
         # and publish only completed conversions on the same filesystem.
@@ -365,6 +385,8 @@ class YoutubeDownloader:
                     )
                     stack.callback(encoding.stop)
                 opts.update(self._progress_hooks(kind, on_progress, encoding))
+            for key in ("progress_hooks", "postprocessor_hooks"):
+                opts[key] = [*opts.get(key, []), self._stop_if_cancelled]
             if kind == "video":
                 opts["postprocessor_args"] = self._encoder_args(encoding)
             with YoutubeDL(cast("Any", opts)) as ydl:

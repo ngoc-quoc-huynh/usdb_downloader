@@ -8,7 +8,7 @@ from rich.console import Console as RichConsole
 
 from usdb_downloader.console import Console, _batch_line, _transfer_line
 from usdb_downloader.main import _TerminalFormatter
-from usdb_downloader.progress import BatchProgress, Track
+from usdb_downloader.progress import BatchProgress, LibraryProgress, Track
 
 
 def test_print_song_error_displays_markup_like_filename_literally() -> None:
@@ -143,6 +143,25 @@ def test_replaygain_updates_one_spinner_on_narrow_terminals() -> None:
             assert spinner.text.plain == "Analyzing loudness"
             assert "ETA" not in render().renderables[-1].plain
         live.assert_called_once()
+
+
+def test_update_progress_shows_each_stage_on_one_line() -> None:
+    console = Console(True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=40)
+    with (
+        patch("usdb_downloader.console.Live") as live,
+        console.update_progress() as report,
+    ):
+        line = live.call_args.args[0]
+        spinner = line.renderable
+        assert line.left == 5
+        assert live.call_args.kwargs["transient"]
+        assert spinner.text.plain == "Downloading"
+        report("Downloading", 42.9)
+        assert spinner.text.plain.startswith("Downloading  42% █")
+        assert len(spinner.text) <= 33
+        report("Unpacking", None)
+        assert spinner.text.plain == "Unpacking"
 
 
 def test_verbose_replaygain_steps_are_logged_without_a_spinner() -> None:
@@ -323,6 +342,44 @@ def test_batch_eta_uses_encoding_time_then_completed_song_average() -> None:
         assert "ETA" not in _batch_line(batch).plain
 
 
+def test_library_eta_uses_average_time_of_finished_songs() -> None:
+    progress = LibraryProgress(total=4, started=0)
+    with patch("usdb_downloader.console.monotonic") as clock:
+        clock.return_value = 30
+        assert "0%  0/4 done  Estimating" in _batch_line(progress).plain
+        progress.start_song(2, 60)
+        clock.return_value = 80
+        assert "25%  1/4 done  ETA ~02:40" in _batch_line(progress).plain
+        # A song slower than average must not reduce the time for later songs.
+        clock.return_value = 200
+        assert "ETA ~02:00" in _batch_line(progress).plain
+        # Nothing is left to estimate when the last song is slower than average.
+        progress.start_song(4, 240)
+        clock.return_value = 400
+        assert _batch_line(progress).plain.endswith("3/4 done  ")
+
+
+def test_library_progress_has_no_gap_for_track_bars() -> None:
+    progress = LibraryProgress(total=300, started=0)
+    assert _batch_line(progress, 80).plain.startswith("  └─ Overall   0.0% ─")
+    progress.start_song(38, 60)
+    assert _batch_line(progress, 80).plain.startswith("  └─ Overall  12.3% █")
+
+
+def test_long_spinner_messages_stay_on_one_line() -> None:
+    console = Console(True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=30)
+    with (
+        patch("usdb_downloader.console.Live") as live,
+        console.print_song_step_spinner("Decoding " + "long " * 20) as update,
+    ):
+        spinner = live.call_args.kwargs["get_renderable"]().renderables[0]
+        for message in ("Decoding", "Checking"):
+            assert spinner.text.plain.startswith(message)
+            assert spinner.text.plain.endswith("…") and len(spinner.text) == 28
+            update("Checking " + "long " * 20)
+
+
 def test_cached_and_failed_songs_count_without_skewing_batch_eta() -> None:
     output = StringIO()
     console = Console(enabled=True)
@@ -420,6 +477,20 @@ def test_redirected_song_steps_stay_in_one_tree() -> None:
         "  └─ ✓ Completed",
         "",
     ]
+
+
+def test_interrupted_batch_counts_the_remaining_songs() -> None:
+    console, output = _redirected()
+    console.print_song_count(3)
+    console.print_song_start(1, 3, "First")
+    console.print_song_success()
+    console.print_song_start(2, 3, "Second")
+    console.print_song_step("⚠ Stopping…")
+    console.print_summary(1)
+    lines = output.getvalue().splitlines()
+    start = lines.index("Summary:")
+    assert lines[start - 2 : start] == ["  ├─ ⚠ Stopping…", ""]
+    assert "  Not processed: 2" in lines[start:]
 
 
 def test_empty_input_explains_what_to_do_before_the_summary() -> None:

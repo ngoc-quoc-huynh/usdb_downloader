@@ -12,11 +12,12 @@ from rich.console import Console as RichConsole
 from rich.console import Group
 from rich.live import Live
 from rich.markup import escape as escape_markup
+from rich.padding import Padding
 from rich.prompt import Confirm
 from rich.spinner import Spinner
 from rich.text import Text
 
-from usdb_downloader.progress import BatchProgress, Track
+from usdb_downloader.progress import BatchProgress, LibraryProgress, Track
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
@@ -81,13 +82,13 @@ def _batch_line(
     prefix = "Overall " if compact else f"  {'└' if width else '├'}─ Overall  "
     if width >= _ALIGNED_WIDTH:
         # Line up with the percentages in `_transfer_line`.
-        label = label.rjust(32 - len(prefix))
+        label = label.rjust(32 - len(prefix) if batch.has_tracks else 4)
     line = Text(f"{prefix}{label}%", style="bold white")
     detail = Text() if compact else Text(f"{batch.done}/{batch.total} done  ")
     eta = batch.eta(now, tracks)
-    if eta is not None:
+    if eta:
         detail.append(f"ETA ~{_duration(eta)}", "cyan")
-    elif not batch.saving:
+    elif eta is None and not batch.saving:
         detail.append("Estimating…")
     reserved = 13 if compact else 21 + 2 * len(str(batch.total))
     available = (
@@ -178,6 +179,20 @@ class Console:
                 self._live = None
 
     @contextmanager
+    def library_progress(self, total: int) -> Generator[Callable[[], None]]:
+        """Show overall progress. Call the yielded function after each song."""
+        if not total or not self._enabled or not self._console.is_interactive:
+            yield lambda: None
+            return
+        now = monotonic()
+        batch = self._batch = LibraryProgress(total, now, song_started=now)
+        try:
+            with self.batch_progress():
+                yield lambda: batch.start_song(batch.index + 1, monotonic())
+        finally:
+            self._batch = None
+
+    @contextmanager
     def _show(self, render: Callable[[], Text | Group]) -> Generator[None]:
         if self._live is None:
             with Live(console=self._console, get_renderable=render, transient=True):
@@ -211,6 +226,24 @@ class Console:
 
     def update_status(self, message: str) -> None:
         self._console.print(Text(message))
+
+    @contextmanager
+    def update_progress(self) -> Generator[Callable[[str, float | None], None]]:
+        """Show the current stage of an update on a temporary line."""
+        spinner = Spinner("dots")
+
+        def report(stage: str, percent: float | None) -> None:
+            text = Text(stage)
+            if percent is not None:
+                text.append(f" {int(percent):3}%", "bold cyan")
+                available = self._console.width - len(text) - 8
+                text.append(_bar(percent, min(_BAR_WIDTH, available)))
+            spinner.update(text=text)
+
+        report("Downloading", None)
+        line = Padding.indent(spinner, 5)
+        with Live(line, console=self._console, transient=True):
+            yield report
 
     def update_result(self, message: str, *, success: bool, nested: bool) -> None:
         line = Text("  └─ " if nested else "")
@@ -355,11 +388,15 @@ class Console:
         failures: Sequence[tuple[str, str]] = (),
         skipped: Sequence[str] = (),
     ) -> None:
+        batch = self._batch
+        remaining = batch.total - batch.done if batch else 0
+        if remaining:
+            self._print()  # The interrupted song has no closing line.
         self._print("[bold]Summary:[/bold]")
         self._print(f"  [green]✓ Successful: {processed}[/green]")
         self._print_problem_count("Failed", len(failures), "✗", "red")
-        if self._batch:
-            batch = self._batch
+        self._print_remaining(remaining)
+        if batch:
             self._print(
                 f"  Downloaded: {batch.samples}  ·  Cached: {processed - batch.samples}"
             )
@@ -367,13 +404,7 @@ class Console:
             if batch.samples:
                 average = _duration(batch.sample_seconds / batch.samples)
                 self._print(f"  Average per downloaded song: {average}")
-        if failures:
-            self._print("\n[bold red]Failed songs[/bold red]")
-            for name, reason in failures:
-                line = Text("  ✗ ", style="red")
-                line.append(safe_text(name), style="bold default")
-                line.append(f" — {safe_text(reason)}", style="default")
-                self._print(line)
+        self._print_failures(failures)
         if skipped:
             self._print(
                 f"\n[bold yellow]Skipped ({len(skipped)})[/bold yellow]"
@@ -382,6 +413,19 @@ class Console:
             for name in skipped:
                 self._print(Text(f"  • {safe_text(name)}"))
         self._print()
+
+    def _print_remaining(self, count: int) -> None:
+        if count:
+            self._print(f"  Not processed: {count}")
+
+    def _print_failures(self, failures: Sequence[tuple[str, str]]) -> None:
+        if failures:
+            self._print("\n[bold red]Failed songs[/bold red]")
+            for name, reason in failures:
+                line = Text("  ✗ ", style="red")
+                line.append(safe_text(name), style="bold default")
+                line.append(f" — {safe_text(reason)}", style="default")
+                self._print(line)
 
     def _print_problem_count(
         self, label: str, count: int, mark: str, style: str
@@ -410,25 +454,41 @@ class Console:
             line.append(f" {safe_text(message)}")
             self._print(line)
 
-    def library_summary(self, passed: int, warnings: int, failed: int) -> None:
+    def library_summary(
+        self,
+        passed: int,
+        warnings: int,
+        failures: Sequence[tuple[str, str]],
+        remaining: int = 0,
+    ) -> None:
         self._end_list()
         self._print("[bold]Summary:[/bold]")
         self._print(f"  [green]✓ Passed: {passed}[/green]")
         self._print_problem_count("Warnings", warnings, "⚠", "yellow")
-        self._print_problem_count("Failed", failed, "✗", "red")
+        self._print_problem_count("Failed", len(failures), "✗", "red")
+        self._print_remaining(remaining)
+        self._print_failures(failures)
 
-    def print_failure(self, message: str) -> None:
+    def print_failure(self, message: str, hint: str = "") -> None:
         self._print(f"\n[red]✗ {escape(message)}[/red]")
+        if hint:
+            self._print(f"  {escape(hint)}")
 
     @contextmanager
     def print_song_step_spinner(self, message: str) -> Generator[Callable[[str], None]]:
         if self._enabled and self._console.is_interactive:
-            spinner = Spinner("dots", text=Text(safe_text(message)))
-            if self._batch:
+
+            def one_line(label: str) -> Text:
+                text = Text(safe_text(label))
+                text.truncate(self._console.width - 2, overflow="ellipsis")
+                return text
+
+            spinner = Spinner("dots", text=one_line(message))
+            if self._batch and self._batch.has_tracks:
                 self._batch.saving = True
 
             def update(label: str) -> None:
-                spinner.update(text=Text(safe_text(label)))
+                spinner.update(text=one_line(label))
                 if self._live:
                     self._live.refresh()
 

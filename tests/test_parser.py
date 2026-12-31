@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -12,9 +13,6 @@ from usdb_downloader.parser import (
     SongInputError,
     SongReadError,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 @pytest.fixture
@@ -253,6 +251,16 @@ def test_utf8_bom_preserves_first_header(
     song = parser.read_song(source)
     assert song.headers["BPM"] == "120"
     assert song.lyrics == [": 0 1 1 Hi"]
+
+
+def test_songs_are_processed_in_alphabetical_order(
+    parser: Parser, input_path: Path
+) -> None:
+    sources = [input_path / f"{name}.txt" for name in "ABC"]
+    for source in sources:
+        source.write_text("#VIDEO:v=dQw4w9WgXcQ\n", encoding="utf-8")
+    with patch.object(Path, "glob", return_value=iter(sources[::-1])):
+        assert list(parser.iter_sources()) == sources
 
 
 def test_source_scan_matches_parser_and_reloads_current_song(

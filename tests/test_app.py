@@ -627,7 +627,7 @@ async def test_each_song_is_published_before_reading_the_next(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancellations", [1, 3])
 async def test_cancel_drains_both_streams_before_cleaning_staging(
-    app: App, output_dir: Path, cancellations: int
+    app: App, output_dir: Path, mock_console: MagicMock, cancellations: int
 ) -> None:
     files = [File(name=str(i), video_id=f"{i:011}") for i in range(2)]
     mock_songs(app, files)
@@ -660,11 +660,40 @@ async def test_cancel_drains_both_streams_before_cleaning_staging(
             run.cancel()
             await asyncio.sleep(0)
         assert not run.done()
+        steps = [entry.args[0] for entry in mock_console.print_song_step.mock_calls]
+        assert steps.count("⚠ Stopping…") == 1
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await run
     assert len(finished) == 2
+    # Finished songs stay visible after an interrupt.
+    mock_console.print_summary.assert_called_once_with(
+        processed=0, failures=[], skipped=[]
+    )
     assert all(not path.exists() for path in paths)
     assert not list(output_dir.rglob("*.mp4"))
     assert not (output_dir / files[1].name).exists()
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_message_still_waits_for_the_worker(
+    app: App, mock_console: MagicMock
+) -> None:
+    # A closed output pipe makes printing fail.
+    mock_console.print_song_step.side_effect = RuntimeError("Closed output")
+    app._youtube_downloader.cancel = MagicMock()
+    release = asyncio.Event()
+    run = asyncio.create_task(app._finish_before_cleanup(release.wait()))
+    await asyncio.sleep(0)
+    run.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    try:
+        mock_console.print_song_step.assert_called_once()
+        app._youtube_downloader.cancel.assert_called_once()
+        assert not run.done()
+    finally:
+        release.set()
+        with pytest.raises(RuntimeError, match="Closed output"):
+            await run

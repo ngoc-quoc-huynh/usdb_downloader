@@ -6,7 +6,7 @@ import sys
 import tarfile
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -193,6 +193,44 @@ def test_install_keeps_previous_version(
     assert (folder / bundle.binary("usdb-downloader-v2.0.0")).read_bytes() == b"old"
     assert (folder / "runtime-v2.0.0").is_dir()
     assert (folder / "runtime-v3.0.0" / bundle.binary("deno")).is_file()
+
+
+@pytest.mark.parametrize(
+    ("known", "percents"), [(True, [40, 80, 100]), (False, [None] * 3)]
+)
+def test_download_reports_progress(
+    tmp_path: Path, known: bool, percents: list[float | None]
+) -> None:
+    data = bytes(5 * 512 * 1024)
+    response = MagicMock(length=len(data) if known else None)
+    response.__enter__.return_value = response
+    response.read.side_effect = BytesIO(data).read
+    report = MagicMock()
+    with patch.object(updates, "urlopen", return_value=response):
+        updates.download_verified(
+            "https://example.invalid",
+            tmp_path / "archive",
+            f"sha256:{hashlib.sha256(data).hexdigest()}",
+            report,
+        )
+    assert report.call_args_list == [
+        call("Downloading", percent) for percent in percents
+    ]
+
+
+def test_install_reports_unpacking_after_the_download(
+    portable_exe: Path, bundle: Bundle, version_check: MagicMock
+) -> None:
+    data = _archive(bundle)
+    response = MagicMock(length=len(data.getvalue()))
+    response.__enter__.return_value = response
+    response.read.side_effect = data.read
+    report = MagicMock()
+    with patch.object(updates, "urlopen", return_value=response):
+        updates.install(_release(data), report)
+    version_check.assert_called_once()
+    assert portable_exe.read_bytes() == b"new"
+    assert report.call_args_list == [call("Downloading", 100), call("Unpacking", None)]
 
 
 def test_install_removes_only_older_versions(

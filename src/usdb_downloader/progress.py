@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import ClassVar, NamedTuple
 
 type ProgressCallback = Callable[
     [str, str, float | None, float | None, float | None], None
@@ -34,6 +34,9 @@ class Track(NamedTuple):
 
 @dataclass
 class BatchProgress:
+    # Whether a song has audio and video tracks with their own progress.
+    has_tracks: ClassVar[bool] = True
+
     total: int
     started: float
     index: int = 1
@@ -92,3 +95,16 @@ class BatchProgress:
         else:
             return None
         return remaining + future * average if remaining > 0 else None
+
+
+class LibraryProgress(BatchProgress):
+    """Progress of a library scan, measured in finished songs."""
+
+    has_tracks = False
+
+    def eta(self, now: float, tracks: dict[str, Track] | None = None) -> float | None:
+        if not self.done:
+            return None
+        average = (self.song_started - self.started) / self.done
+        current = max(0, average - (now - self.song_started))
+        return current + (self.total - self.index) * average

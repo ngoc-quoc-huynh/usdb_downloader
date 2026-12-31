@@ -1,16 +1,15 @@
 import shutil
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from rich.console import Console as RichConsole
 
 from usdb_downloader import audio_tags, library, main, media_pair, replaygain
 from usdb_downloader.console import Console
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def _run_offline(*args: str) -> None:
@@ -145,7 +144,14 @@ def test_normalization_skips_oversized_index_and_continues(
     assert large.read_bytes() == before
     assert replaygain.inspect(good).ready
     output = capsys.readouterr().out
-    assert _summary(output) == ["✓ Passed: 1", "Warnings: 0", "✗ Failed: 1"]
+    assert _summary(output) == [
+        "✓ Passed: 1",
+        "Warnings: 0",
+        "✗ Failed: 1",
+        "",
+        "Failed songs",
+        "✗ large.txt — Could not add volume tags (ReplayGain)",
+    ]
 
 
 def test_deep_check_catches_damaged_aac_frames(
@@ -176,7 +182,7 @@ def test_deep_check_reports_shared_timeout_without_retrying(
         assert library.run(tmp_path, Console(True), deep=True) == 1
         decode.assert_called_once_with(tmp_path / "shared.mp3", "a:0")
     output = capsys.readouterr().out
-    assert output.count("Timed out checking audio") == 2
+    assert output.count("└─ ✗ Timed out checking audio") == 2
     assert "Failed: 2" in output
 
 
@@ -211,7 +217,50 @@ def test_deep_check_decodes_each_shared_stream_once(
         assert decode.call_count == 3
     output = capsys.readouterr().out
     assert "Unreadable" not in output and "Could not inspect" not in output
+    assert "Overall" not in output
     assert before == {p: p.stat().st_mtime_ns for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize(
+    ("mode", "worker", "result"),
+    [
+        ({}, "_probe", True),
+        ({"deep": True}, "_decode", True),
+        ({"normalize": True}, "_normalize", None),
+    ],
+)
+def test_library_modes_show_overall_progress(
+    tmp_path: Path, mode: dict[str, bool], worker: str, result: bool | None
+) -> None:
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.txt").write_text(f"#MP3:{name}.mp3")
+        (tmp_path / f"{name}.mp3").write_bytes(b"audio")
+    (tmp_path / "broken.txt").write_bytes(b"#TITLE:\xff")
+    (tmp_path / "notes.txt").write_text("Notes")
+    console = Console(True)
+    console._console = RichConsole(file=StringIO(), force_interactive=True, width=80)
+    lines: list[str] = []
+
+    with (
+        patch("usdb_downloader.console.Live") as live,
+        patch.object(library.shutil, "which", return_value="ffmpeg"),
+        patch.object(library, worker) as work,
+    ):
+
+        def record(*_: object) -> bool | None:
+            screen = RichConsole(file=StringIO(), width=80)
+            with screen.capture() as capture:
+                screen.print(live.call_args.kwargs["get_renderable"]())
+            lines.append(capture.get())
+            return result
+
+        work.side_effect = record
+        assert library.run(tmp_path, console, **mode) == 1
+        live.assert_called_once()
+
+    # The unreadable song counts, but the notes do not.
+    assert "33.3%" in lines[0] and "1/3 done" in lines[0]
+    assert "66.6%" in lines[1] and "2/3 done" in lines[1]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Colons are reserved on Windows")
@@ -367,6 +416,9 @@ def test_library_results_are_marked_and_separate_from_the_summary(
         "  ✓ Passed: 2",
         "  Warnings: 0",
         "  ✗ Failed: 1",
+        "",
+        "Failed songs",
+        "  ✗ Bad.txt — Audio file is missing, empty or not a regular file",
     ]
 
 
@@ -386,7 +438,14 @@ def test_instrumental_result_joins_the_tree_of_its_song(
         "  ├─ ✓ ReplayGain tags written (-4.20 dB)\n"
         "  └─ ✗ Instrumental: Could not add volume tags (ReplayGain)\n"
     ) in output
-    assert _summary(output) == ["✓ Passed: 1", "Warnings: 0", "✗ Failed: 1"]
+    assert _summary(output) == [
+        "✓ Passed: 1",
+        "Warnings: 0",
+        "✗ Failed: 1",
+        "",
+        "Failed songs",
+        "✗ Song.txt — Instrumental: Could not add volume tags (ReplayGain)",
+    ]
 
 
 def test_interrupt_still_shows_tracks_that_were_already_tagged(
@@ -403,3 +462,71 @@ def test_interrupt_still_shows_tracks_that_were_already_tagged(
     ):
         library.run(tmp_path, Console(True), normalize=True)
     assert "  └─ ✓ ReplayGain tags written (-4.20 dB)" in capsys.readouterr().out
+
+
+def test_interrupt_summarizes_the_songs_checked_so_far(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for number in range(4):
+        (tmp_path / f"{number}.txt").write_text(f"#MP3:{number}.mp3")
+        (tmp_path / f"{number}.mp3").write_bytes(b"audio")
+    with (
+        patch.object(library, "_probe", side_effect=[False, True, KeyboardInterrupt]),
+        patch.object(replaygain, "inspect"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        library.run(tmp_path, Console(True))
+    assert _summary(capsys.readouterr().out) == [
+        "✓ Passed: 1",
+        "Warnings: 0",
+        "✗ Failed: 1",
+        "Not processed: 2",
+        "",
+        "Failed songs",
+        "✗ 0.txt — Unreadable or unsupported audio",
+    ]
+
+
+def test_folders_are_processed_in_alphabetical_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    names = [f"Song {number}" for number in range(10)]
+    for name in reversed(names):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "song.txt").write_text("#MP3:missing.mp3")
+    assert library.run(tmp_path, Console(True)) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert [line[:6] for line in lines if line.startswith("Song ")] == names
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("missing", "Song library not found: "),
+        ("file", "Song library must be a folder, not a file or link: "),
+        ("link", "Song library must be a folder, not a file or link: "),
+    ],
+)
+def test_unusable_library_names_the_folder_and_the_option(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    message: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    root = Path("library")
+    if kind == "file":
+        root.touch()
+    elif kind == "link":
+        (tmp_path / "target").mkdir()
+        try:
+            root.symlink_to(tmp_path / "target")
+        except OSError:
+            pytest.skip("Symbolic links are unavailable")
+    assert library.run(root, Console(True)) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "",
+        f"✗ {message}library",
+        "  Use -o to choose your song library.",
+    ]

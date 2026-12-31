@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Ctrl+C now stops a running download instead of finishing the song first. The summary still lists what was done until then.
+- Downloads now exit with code 1 if a song fails or the input folder is missing, and with code 130 after Ctrl+C.
+- Songs are now processed in alphabetical order.
+- Messages about a missing folder or a failed update check now say what is wrong and what to do.
+
+### Added
+
+- `--check` and `--normalize-only` now show overall progress and estimated time remaining, and list failed songs in the summary.
+- Updates now show their download progress.
+
 ## [2.3.0] - 2026-12-30
 
 ### Changed

@@ -23,22 +23,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def _finish_before_cleanup[T](work: Coroutine[object, object, T]) -> T:
-    # Cancelling to_thread doesn't stop its worker from writing to staging.
-    task = asyncio.create_task(work)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # Further cancellation requests must not cancel the worker's waiter.
-        drain = asyncio.gather(task, return_exceptions=True)
-        while not drain.done():
-            try:
-                await asyncio.shield(drain)
-            except asyncio.CancelledError:
-                continue
-        raise
-
-
 class App:
     def __init__(
         self,
@@ -51,15 +35,15 @@ class App:
         self._parser = Parser(input_dir=input_dir, output_dir=output_dir)
         self._youtube_downloader = YoutubeDownloader()
         self._update_check: asyncio.Task[updates.Release | None] | None = None
+        self.failures: list[tuple[str, str]] = []
 
     async def run(self) -> updates.Release | None:
         logger.info("Starting application")
 
-        failures: list[tuple[str, str]] = []
         skipped: list[str] = []
 
         def fail(path: Path, reason: str) -> None:
-            failures.append((path.name, reason))
+            self.failures.append((path.name, reason))
             self._console.print_song_error(f"{path.name} — {reason}")
 
         def on_file_error(path: Path, error: BaseException | None) -> None:
@@ -92,42 +76,64 @@ class App:
         )
 
         self._console.print_song_count(len(files))
-        if not files and not failures and not skipped:
+        if not files and not self.failures and not skipped:
             return None
 
         processed = 0
-        with self._console.batch_progress():
-            # Process one song at a time so only one video encoder can run.
-            for idx, source in enumerate(files, 1):
-                self._console.print_song_start(
-                    idx=idx, total=len(files), name=source.stem
-                )
-                try:
-                    await self._prepare_song(source)
-                except SongReadError as error:
-                    on_file_error(source, error.__cause__)
-                except YoutubeDownloaderException as error:
-                    fail(source, error.reason)
-                except replaygain.ReplayGainError:
-                    fail(source, "Could not add volume tags (ReplayGain)")
-                except OSError as error:
-                    logger.error("Could not save song %s: %s", source.stem, error)
-                    if isinstance(error, PermissionError):
-                        fail(source, "Permission denied saving song")
-                    elif error.errno == errno.ENOSPC:
-                        fail(source, "Not enough disk space to save song")
+        try:
+            with self._console.batch_progress():
+                # Process one song at a time so only one video encoder can run.
+                for idx, source in enumerate(files, 1):
+                    self._console.print_song_start(
+                        idx=idx, total=len(files), name=source.stem
+                    )
+                    try:
+                        await self._prepare_song(source)
+                    except SongReadError as error:
+                        on_file_error(source, error.__cause__)
+                    except YoutubeDownloaderException as error:
+                        fail(source, error.reason)
+                    except replaygain.ReplayGainError:
+                        fail(source, "Could not add volume tags (ReplayGain)")
+                    except OSError as error:
+                        logger.error("Could not save song %s: %s", source.stem, error)
+                        if isinstance(error, PermissionError):
+                            fail(source, "Permission denied saving song")
+                        elif error.errno == errno.ENOSPC:
+                            fail(source, "Not enough disk space to save song")
+                        else:
+                            fail(source, "Could not save song files")
                     else:
-                        fail(source, "Could not save song files")
-                else:
-                    self._console.print_song_success()
-                    processed += 1
-
-        self._console.print_summary(
-            processed=processed, failures=failures, skipped=skipped
-        )
+                        self._console.print_song_success()
+                        processed += 1
+        finally:
+            # An interrupt must not hide the songs finished so far.
+            self._console.print_summary(
+                processed=processed, failures=self.failures, skipped=skipped
+            )
         logger.info("Finished application")
         check, self._update_check = self._update_check, None
         return await check if check else None
+
+    async def _finish_before_cleanup[T](self, work: Coroutine[object, object, T]) -> T:
+        # Cancelling to_thread doesn't stop its worker from writing to staging.
+        task = asyncio.create_task(work)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._youtube_downloader.cancel()
+            try:
+                self._console.print_song_step("⚠ Stopping…")
+            finally:
+                # Neither a closed output pipe nor further cancellation requests
+                # may cut the wait short.
+                drain = asyncio.gather(task, return_exceptions=True)
+                while not drain.done():
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError:
+                        continue
+            raise
 
     async def _prepare_song(self, source: Path) -> None:
         file = await asyncio.to_thread(self._parser.read_song, source)
@@ -146,7 +152,7 @@ class App:
                 with self._console.print_song_step_spinner(
                     "Checking ReplayGain"
                 ) as update:
-                    audio, gain = await _finish_before_cleanup(
+                    audio, gain = await self._finish_before_cleanup(
                         asyncio.to_thread(
                             replaygain.stage,
                             cached.audio,
@@ -176,7 +182,9 @@ class App:
                 return artwork
 
             with self._console.print_song_step_spinner("Saving song files"):
-                artwork = await _finish_before_cleanup(asyncio.to_thread(save_song))
+                artwork = await self._finish_before_cleanup(
+                    asyncio.to_thread(save_song)
+                )
             if gain is not None:
                 self._console.print_song_step(f"ReplayGain tags written ({gain})")
             if artwork:
@@ -214,7 +222,7 @@ class App:
                         reason="Could not add volume tags (ReplayGain)"
                     ) from error
 
-            audio = await _finish_before_cleanup(
+            audio = await self._finish_before_cleanup(
                 self._youtube_downloader.download_pair(
                     video_id,
                     staged,

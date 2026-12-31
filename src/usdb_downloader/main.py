@@ -116,8 +116,9 @@ def _update(console: Console, release: updates.Release | None = None) -> int:
             console.update_status("Update using your original installation method.")
         elif console.confirm_update():
             installing = True
-            console.update_status("  ├─ Downloading and verifying the update…")
-            updates.install(release)
+            console.update_status(f"  ├─ Updating to {release.tag}")
+            with console.update_progress() as on_progress:
+                updates.install(release, on_progress)
             console.update_result(
                 f"Updated to {release.tag}. Ready for your next run.",
                 success=True,
@@ -130,7 +131,9 @@ def _update(console: Console, release: updates.Release | None = None) -> int:
         return 1
     except Exception:
         console.update_result(
-            "Update failed. Check your connection and folder access.",
+            "Update failed. Check your connection and folder access."
+            if installing
+            else "Could not check for updates. Check your connection.",
             success=False,
             nested=installing,
         )
@@ -164,25 +167,32 @@ def _run() -> None:
                     deep=args.deep,
                 )
             )
+        if not args.input_dir.is_dir():
+            logger.error("Input directory not found: %s", args.input_dir)
+            console.print_failure(
+                f"Input directory not found: {args.input_dir}",
+                "Create it and add USDB .txt files, or use -i to pick another folder.",
+            )
+            raise SystemExit(1)
         console.print_header(
             input_dir=args.input_dir,
             output_dir=args.output_dir,
             app_version=_app_version,
         )
-        release = asyncio.run(
-            App(
-                input_dir=args.input_dir,
-                output_dir=args.output_dir,
-                console=console,
-            ).run()
+        app = App(
+            input_dir=args.input_dir,
+            output_dir=args.output_dir,
+            console=console,
         )
+        release = asyncio.run(app.run())
         if release:
             _update(console, release)
+        if app.failures:
+            raise SystemExit(1)
     except KeyboardInterrupt:
         console.print_interrupt()
         logger.info("Interrupted by user")
-        if local or args.update:
-            raise SystemExit(130) from None
+        raise SystemExit(130) from None
     except Exception as e:
         console.print_failure(f"Application failed: {e}")
         logger.exception("Application failed")
