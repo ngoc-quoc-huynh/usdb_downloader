@@ -14,7 +14,7 @@ version = "2.3.0"
 description = "A command-line tool for downloading and managing UltraStar Deluxe song files from USDB (UltraStar Deluxe Database)."
 readme = "README.md"
 license = { file = "LICENSE" }
-authors = [{name = "Ngoc Quoc Huynh", email = "ngoc.quoci.huynh@gmail.com"}]
+authors = [{name = "Ngoc Quoc Huynh", email = "ngoc.quoci.huynh+usdb-downloader@gmail.com"}]
 requires-python = ">=3.15"
 dependencies = [
     "mutagen>=1.48.1",
