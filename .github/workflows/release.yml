@@ -76,8 +76,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh run download "$GITHUB_RUN_ID" --dir files
           awk -v heading="[${TAG#v}]" \
             '$1 == "##" { found = $2 == heading; next } found' CHANGELOG.md > notes.md
+          grep -q '^- ' notes.md ||
+            { echo "::error::CHANGELOG.md has no entries for $TAG"; exit 1; }
+          gh run download "$GITHUB_RUN_ID" --dir files
           gh release create "$TAG" files/*/* --draft --verify-tag --title "$TAG" \
             --notes-file notes.md

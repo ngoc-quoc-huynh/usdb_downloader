@@ -69,7 +69,8 @@ licensed under the [BSD-3-Clause License](LICENSE).
    Run `uv lock`, add the changes to [CHANGELOG.md](CHANGELOG.md) and commit.
 2. Push a tag that matches the version, in the form `vX.Y.Z`. GitHub builds and
    tests the Windows installer and the Mac archive. If both pass, it creates
-   a draft release with both files and that version's changelog entry.
+   a draft release with both files and that version's changelog entry. It
+   creates no draft if that entry is missing.
 3. Make sure you can provide the source code that the bundled licenses
    require, including for [FFmpeg](https://ffmpeg.org/legal.html) and its
    libraries.
