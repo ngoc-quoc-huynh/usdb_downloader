@@ -5,8 +5,7 @@ on:
   workflow_dispatch:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,18 +29,6 @@ jobs:
         uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           version: "2026.12.17"
-          install_args: "python uv github:jellyfin/jellyfin-ffmpeg"
-
-      - name: Cache uv
-        id: uv-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-uv-
-      - name: Sync dependencies
-        run: uv sync --frozen
 
       - name: Check formatting, lint, types and tests
         run: make check

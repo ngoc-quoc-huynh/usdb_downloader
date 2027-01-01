@@ -3,22 +3,22 @@
 check: check_style test
 
 check_style:
-	uv run ruff format src/ tests/ scripts/ --check
-	uv run ruff check src/ tests/ scripts/
-	uv run pyright src/ tests/ scripts/
+	uv run --locked ruff format --check src tests scripts
+	uv run --locked ruff check src tests scripts
+	uv run --locked pyright src tests scripts
 
 fix_style:
-	uv run ruff check src/ tests/ scripts/ --fix
-	uv run ruff format src/ tests/ scripts/
+	uv run --locked ruff check --fix src tests scripts
+	uv run --locked ruff format src tests scripts
 
 run:
-	uv run usdb-downloader
+	uv run --locked usdb-downloader
 
 run_in_docker:
 	docker compose run --rm usdb-downloader
 
 test:
-	uv run pytest -v --tb=long
+	uv run --locked pytest -v --tb=long
 
 portable:
 	sh scripts/build_portable.sh

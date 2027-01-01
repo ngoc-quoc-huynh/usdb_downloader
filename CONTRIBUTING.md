@@ -22,12 +22,16 @@ These steps work on Apple Silicon Macs and x64 Linux.
    ```sh
    mise trust
    mise install
-   uv run usdb-downloader --help
+   uv run --locked usdb-downloader --help
    ```
 
 Run the [README examples](README.md#download-songs) from the project root.
-Prefix each command with `uv run` and use your library's full path instead
+Prefix each command with `uv run --locked` and use your library's full path instead
 of `.`. After pulling updates, run `mise install` again.
+
+Local Make targets and CI use `uv run --locked` to sync dependencies from
+`uv.lock` automatically. If you change dependencies in `pyproject.toml`, run
+`uv lock` and commit the updated lockfile with your changes.
 
 ## Make a change
 
