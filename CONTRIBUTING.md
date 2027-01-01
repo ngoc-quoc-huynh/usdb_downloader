@@ -67,10 +67,10 @@ licensed under the [BSD-3-Clause License](LICENSE).
 
 1. Update the version in `pyproject.toml` and `src/usdb_downloader/__init__.py`.
    Run `uv lock`, add the changes to [CHANGELOG.md](CHANGELOG.md) and commit.
-2. Push a tag that matches the version, in the form `vX.Y.Z`. GitHub builds and
-   tests the Windows installer and the Mac archive. If both pass, it creates
-   a draft release with both files and that version's changelog entry. It
-   creates no draft if that entry is missing.
+2. Push a tag that matches the version, in the form `vX.Y.Z`. GitHub runs
+   `make check` on the tagged commit while it builds and tests the Windows
+   installer and Mac archive. It creates a draft with both downloads only
+   if all checks and builds pass and the changelog has an entry for the tag.
 3. Make sure you can provide the source code that the bundled licenses
    require, including for [FFmpeg](https://ffmpeg.org/legal.html) and its
    libraries.

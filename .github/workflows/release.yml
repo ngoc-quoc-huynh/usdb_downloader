@@ -9,6 +9,9 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    uses: ./.github/workflows/usdb_downloader.yml
+
   build:
     name: Build ${{ matrix.file }}
     strategy:
@@ -57,7 +60,7 @@ jobs:
   draft:
     name: Create draft release
     if: github.event_name == 'push'
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
