@@ -34,6 +34,9 @@ dev = [
 [project.scripts]
 usdb-downloader = "usdb_downloader.main:main"
 
+[tool.uv]
+exclude-newer = "3 days"
+
 # ============================================================================
 # Ruff Configuration
 # ============================================================================
