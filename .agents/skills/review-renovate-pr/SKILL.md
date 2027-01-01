@@ -34,7 +34,7 @@ CI does not cover these, so a green PR can still break them.
 | `yt-dlp`, `yt-dlp-ejs`, `deno` | Tests mock every download. Compare the release notes with the options and format selectors in `src/usdb_downloader/youtube_downloader.py` and with the supported Deno version. Then download one song into an empty folder with `uv run usdb-downloader -i <input> -o <output>`. |
 | Python | `mise.toml`, `Dockerfile`, and `pyproject.toml` must agree on the minor version. Renovate updates them in separate PRs. |
 | `Dockerfile` or its base images | CI never builds the image. Run `docker compose build`. |
-| FFmpeg | macOS uses the version in `mise.toml`, Windows the one pinned in `scripts/build_portable.py`, which Renovate does not track, and Docker the Debian package. Check that the encoder options still work, and update `scripts/ffmpeg-notices.txt`. |
+| FFmpeg | `mise.toml` pins two builds, which Renovate updates in separate PRs: Jellyfin's for development, CI, and the macOS download, and Gyan's for the Windows download, which only the release workflow installs. Docker uses the Debian package. Check that the encoder options still work, and update `scripts/ffmpeg-notices.txt`. |
 | Anything bundled in the downloads | The Windows and macOS builds run only for a release or when started by hand. Ask the user to run **Actions → Release → Run workflow** on the branch. |
 
 ## Report

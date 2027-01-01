@@ -13,8 +13,14 @@ uv = "0.14.0"
 # The conda-forge build that `ffmpeg` installs encodes HEVC slowly on Macs.
 [tools."github:jellyfin/jellyfin-ffmpeg"]
 version = "8.1.4-1"
+os = ["macos", "linux"]
 
 [tools."github:jellyfin/jellyfin-ffmpeg".platforms]
 macos-arm64 = { asset_pattern = "*_portable_macarm64-gpl.tar.xz" }
 linux-x64 = { asset_pattern = "*_portable_linux64-gpl.tar.xz" }
-windows-x64 = { asset_pattern = "*_portable_win64-clang-gpl.zip" }
+
+# Jellyfin's Windows build contains fdk-aac, whose license is incompatible with the GPL.
+[tools."github:GyanD/codexffmpeg"]
+version = "9.1"
+os = ["windows"]
+asset_pattern = "ffmpeg-*-essentials_build.zip"

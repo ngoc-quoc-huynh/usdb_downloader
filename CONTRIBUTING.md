@@ -90,5 +90,6 @@ can run `sh scripts/build_portable.sh` from Git Bash.
 The tested file appears in `dist/`. Only CI tests a full Windows install
 and uninstall, because that test replaces your user `PATH`.
 
-When you change the bundled FFmpeg, also update the library licenses in
+The Mac download bundles Jellyfin's FFmpeg and the Windows installer Gyan's, both
+pinned in `mise.toml`. When you change one, also update the library licenses in
 `scripts/ffmpeg-notices.txt`.

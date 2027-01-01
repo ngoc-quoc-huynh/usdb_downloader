@@ -10,7 +10,6 @@ import tarfile
 from importlib.metadata import distribution, distributions, version
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile
 
 from usdb_downloader.portable import (
     BUNDLE,
@@ -19,15 +18,8 @@ from usdb_downloader.portable import (
     inventory,
     runtime_name,
 )
-from usdb_downloader.updates import download_verified
 
 _TAG = f"v{version('usdb-downloader')}"
-_FFMPEG_URL = (
-    "https://github.com/GyanD/codexffmpeg/releases/download/9.1/"
-    "ffmpeg-9.1-essentials_build.zip"
-)
-_FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
-_MISE_FFMPEG = "github:jellyfin/jellyfin-ffmpeg"
 _NOTICES = ("LICENSE", "COPYING", "NOTICE")
 
 
@@ -60,29 +52,25 @@ def freeze(root: Path, tag: str, script: str) -> Path:
     return root / "usdb-downloader"
 
 
-def windows_ffmpeg(runtime: Path, work: Path) -> None:
-    archive = work / "ffmpeg.zip"
-    download_verified(_FFMPEG_URL, archive, f"sha256:{_FFMPEG_SHA256}")
+def where(tool: str) -> Path:
+    return Path(subprocess.check_output(["mise", "where", tool], text=True).strip())
+
+
+def windows_ffmpeg(runtime: Path) -> None:
+    folder = where("github:GyanD/codexffmpeg")
     files = {
         "bin/ffmpeg.exe": "ffmpeg.exe",
         "bin/ffprobe.exe": "ffprobe.exe",
         "LICENSE": "licenses/FFmpeg.txt",
         "README.txt": "licenses/FFmpeg-source.txt",
     }
-    with ZipFile(archive) as bundle:
-        for name, target in files.items():
-            with (
-                bundle.open(f"ffmpeg-9.1-essentials_build/{name}") as source,
-                (runtime / target).open("wb") as dest,
-            ):
-                shutil.copyfileobj(source, dest)
+    for name, target in files.items():
+        shutil.copy(folder / name, runtime / target)
 
 
 def macos_ffmpeg(runtime: Path) -> None:
-    """Add the FFmpeg locked in mise.lock, which needs no other libraries."""
-    subprocess.run(["mise", "install", _MISE_FFMPEG], check=True)
-    output = subprocess.check_output(["mise", "where", _MISE_FFMPEG], text=True)
-    folder = Path(output.strip())
+    """Add Jellyfin's FFmpeg, which needs no other libraries."""
+    folder = where("github:jellyfin/jellyfin-ffmpeg")
     for tool in ("ffmpeg", "ffprobe"):
         shutil.copy(folder / tool, runtime)
     shutil.copy("scripts/gpl-3.0.txt", runtime / "licenses/FFmpeg.txt")
@@ -137,7 +125,7 @@ def build(work: Path) -> None:
     if BUNDLE == MACOS:
         macos_ffmpeg(runtime)
     else:
-        windows_ffmpeg(runtime, work)
+        windows_ffmpeg(runtime)
     digest, _, _ = inventory(runtime, app / BUNDLE.binary())
     (runtime / RUNTIME_MARKER).write_bytes(digest)
 

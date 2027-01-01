@@ -2,6 +2,20 @@
 
 lockfile_version = 5
 
+[[tools."github:GyanD/codexffmpeg"]]
+version = "9.1"
+backend = "github:GyanD/codexffmpeg"
+specifiers = ["9.1"]
+
+[tools."github:GyanD/codexffmpeg".options]
+asset_pattern = "ffmpeg-*-essentials_build.zip"
+
+[tools."github:GyanD/codexffmpeg"."platforms.windows-x64"]
+checksum = "sha256:b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+checksum_source = "mise-versions"
+url = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+url_api = "https://api.github.com/repos/GyanD/codexffmpeg/releases/assets/770807296"
+
 [[tools."github:jellyfin/jellyfin-ffmpeg"]]
 version = "8.1.4-1"
 backend = "github:jellyfin/jellyfin-ffmpeg"
@@ -29,20 +43,6 @@ checksum = "sha256:351dd6c83ddf1645faf00e837160ee8f63f64b34722baf593aa10c84c6471
 checksum_source = "mise-versions"
 url = "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.4-1/jellyfin-ffmpeg_8.1.4-1_portable_macarm64-gpl.tar.xz"
 url_api = "https://api.github.com/repos/jellyfin/jellyfin-ffmpeg/releases/assets/959263181"
-
-[[tools."github:jellyfin/jellyfin-ffmpeg"]]
-version = "8.1.4-1"
-backend = "github:jellyfin/jellyfin-ffmpeg"
-specifiers = ["8.1.4-1"]
-
-[tools."github:jellyfin/jellyfin-ffmpeg".options]
-asset_pattern = "*_portable_win64-clang-gpl.zip"
-
-[tools."github:jellyfin/jellyfin-ffmpeg"."platforms.windows-x64"]
-checksum = "sha256:df860b3624794a7b96ceed0010d5929a5a9074172a0ba1d81ba32ee172ba7439"
-checksum_source = "mise-versions"
-url = "https://github.com/jellyfin/jellyfin-ffmpeg/releases/download/v8.1.4-1/jellyfin-ffmpeg_8.1.4-1_portable_win64-clang-gpl.zip"
-url_api = "https://api.github.com/repos/jellyfin/jellyfin-ffmpeg/releases/assets/959664883"
 
 [[tools.python]]
 version = "3.15.3"
